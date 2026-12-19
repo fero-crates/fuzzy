@@ -1,0 +1,11 @@
+[package]
+name = "fuzzy"
+version = "0.1.0"
+description = "High-performance, multi-threaded fuzzy matcher and scorer for file pickers, command palettes, and symbol search"
+license = "MIT"
+repository = "https://github.com/fero-crates/fuzzy"
+authors = ["Fero Contributors"]
+categories = ["algorithms", "text-processing"]
+keywords = ["fuzzy", "search", "matcher", "picker", "smith-waterman"]
+
+[dependencies]

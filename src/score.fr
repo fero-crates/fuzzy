@@ -1,0 +1,1624 @@
+//! Core Smith-Waterman fuzzy scoring engine with ASCII fast path and Unicode
+//! fallback.
+
+use crate::pattern::{Atom, AtomKind, CaseMatching, fold_char_lower};
+
+// ---------------------------------------------------------------------------
+// Scoring constants (nucleo / fzf v2 inspired)
+// ---------------------------------------------------------------------------
+
+const SCORE_MATCH: i32 = 16;
+const PENALTY_GAP_START: i32 = 3;
+const PENALTY_GAP_EXTENSION: i32 = 1;
+
+const BONUS_BOUNDARY: u8 = 8;
+const BONUS_BOUNDARY_WHITE: u8 = 10;
+const BONUS_BOUNDARY_DELIMITER: u8 = 9;
+const BONUS_PATH_SEP: u8 = 11;
+const BONUS_CAMEL123: u8 = 7;
+const BONUS_CONSECUTIVE: i32 = 4;
+const BONUS_PREFIX: u8 = 4;
+const BONUS_FILENAME: u8 = 3;
+const BONUS_FILENAME_START: u8 = 3;
+const BONUS_FIRST_CHAR_MULTIPLIER: i32 = 2;
+
+const NEG_INF: i32 = -1_000_000_000;
+
+// Trace matrix bit flags (2 bits per cell).
+const TRACE_MATCH_CONSEC: u8 = 1;
+const TRACE_GAP_EXTEND: u8 = 2;
+
+// Cap on DP traceback table size (~1 MiB) before falling back to greedy
+// alignment for indices on pathologically huge inputs.
+const MAX_TRACE_CELLS: usize = 1_048_576;
+
+// Character classes for boundary detection.
+const CLASS_WHITE: u8 = 0;
+const CLASS_DELIMITER: u8 = 1;
+const CLASS_NON_WORD: u8 = 2;
+const CLASS_LOWER: u8 = 3;
+const CLASS_UPPER: u8 = 4;
+const CLASS_NUMBER: u8 = 5;
+
+/// Matcher configuration controlling case sensitivity and scoring bonuses.
+///
+/// # Examples
+///
+/// ```
+/// use fuzzy::{CaseMatching, Config};
+///
+/// let default_cfg = Config::default();
+/// assert_eq!(default_cfg.case_matching, CaseMatching::Smart);
+/// assert!(default_cfg.prefer_prefix);
+/// assert!(!default_cfg.path_mode);
+///
+/// let path_cfg = Config::path();
+/// assert!(path_cfg.path_mode);
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Config {
+    /// How uppercase and lowercase characters are compared.
+    pub case_matching: CaseMatching,
+    /// When `true`, awards an extra bonus for matches starting at index `0`.
+    pub prefer_prefix: bool,
+    /// When `true`, favors path separator boundaries (`/` and `\`) and matches
+    /// inside the trailing filename segment over directory prefixes.
+    pub path_mode: bool,
+}
+
+impl Config {
+    /// Default configuration: smart case, prefix preference enabled, general
+    /// text mode (`path_mode = false`).
+    pub const DEFAULT: Config = Config {
+        case_matching: CaseMatching::Smart,
+        prefer_prefix: true,
+        path_mode: false,
+    };
+
+    /// Preset optimized for file paths: smart case, strong bonuses on `/` and
+    /// `\` path boundaries and trailing filename matches.
+    pub const fn path() -> Config {
+        Config {
+            case_matching: CaseMatching::Smart,
+            prefer_prefix: false,
+            path_mode: true,
+        }
+    }
+
+    /// Returns a copy of this config with a different [`CaseMatching`] mode.
+    pub const fn with_case_matching(self, case_matching: CaseMatching) -> Config {
+        Config {
+            case_matching,
+            prefer_prefix: self.prefer_prefix,
+            path_mode: self.path_mode,
+        }
+    }
+
+    /// Returns a copy of this config with `prefer_prefix` set to
+    /// `prefer_prefix`.
+    pub const fn with_prefer_prefix(self, prefer_prefix: bool) -> Config {
+        Config {
+            case_matching: self.case_matching,
+            prefer_prefix,
+            path_mode: self.path_mode,
+        }
+    }
+
+    /// Returns a copy of this config with `path_mode` set to `path_mode`.
+    pub const fn with_path_mode(self, path_mode: bool) -> Config {
+        Config {
+            case_matching: self.case_matching,
+            prefer_prefix: self.prefer_prefix,
+            path_mode,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config::DEFAULT
+    }
+}
+
+/// Reusable DP scratch buffers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DpBuffers {
+    pub(crate) m_row: Vec<i32>,
+    pub(crate) g_row: Vec<i32>,
+    pub(crate) b_row: Vec<u8>,
+    pub(crate) bonuses: Vec<u8>,
+    pub(crate) trace: Vec<u8>,
+}
+
+impl DpBuffers {
+    fn new() -> DpBuffers {
+        DpBuffers {
+            m_row: Vec::new(),
+            g_row: Vec::new(),
+            b_row: Vec::new(),
+            bonuses: Vec::new(),
+            trace: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn ensure_row_cap(&mut self, w: usize) {
+        if self.m_row.len() < w {
+            self.m_row.resize(w, 0);
+        }
+        if self.g_row.len() < w {
+            self.g_row.resize(w, 0);
+        }
+        if self.b_row.len() < w {
+            self.b_row.resize(w, 0);
+        }
+        if self.bonuses.len() < w {
+            self.bonuses.resize(w, 0);
+        }
+    }
+
+    #[inline]
+    fn ensure_trace_cap(&mut self, cells: usize) {
+        if self.trace.len() < cells {
+            self.trace.resize(cells, 0);
+        }
+    }
+}
+
+/// Reusable text conversion buffers (kept separate from [`DpBuffers`] so
+/// disjoint field borrows avoid any cloning).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TextBuffers {
+    pub(crate) needle_ascii: Vec<u8>,
+    pub(crate) haystack_chars: Vec<char>,
+    pub(crate) haystack_lower: Vec<char>,
+    pub(crate) needle_chars: Vec<char>,
+    pub(crate) needle_lower: Vec<char>,
+}
+
+impl TextBuffers {
+    fn new() -> TextBuffers {
+        TextBuffers {
+            needle_ascii: Vec::new(),
+            haystack_chars: Vec::new(),
+            haystack_lower: Vec::new(),
+            needle_chars: Vec::new(),
+            needle_lower: Vec::new(),
+        }
+    }
+}
+
+/// Reusable scratch state owned by [`crate::Matcher`] so repeated matches
+/// perform zero heap allocations in steady state.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Scratch {
+    pub(crate) dp: DpBuffers,
+    pub(crate) text: TextBuffers,
+}
+
+impl Scratch {
+    pub(crate) fn new() -> Scratch {
+        Scratch {
+            dp: DpBuffers::new(),
+            text: TextBuffers::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Character classification & bonus calculation
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn ascii_class(b: u8) -> u8 {
+    if b >= b'a' && b <= b'z' {
+        CLASS_LOWER
+    } else if b >= b'A' && b <= b'Z' {
+        CLASS_UPPER
+    } else if b >= b'0' && b <= b'9' {
+        CLASS_NUMBER
+    } else if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+        CLASS_WHITE
+    } else if b == b'/' || b == b'\\' || b == b':' || b == b';' || b == b'|' {
+        CLASS_DELIMITER
+    } else {
+        CLASS_NON_WORD
+    }
+}
+
+#[inline]
+fn unicode_class(c: char) -> u8 {
+    let code = c as u32;
+    if code < 128 {
+        return ascii_class(code as u8);
+    }
+    if c.is_whitespace() {
+        CLASS_WHITE
+    } else if c.is_lowercase() {
+        CLASS_LOWER
+    } else if c.is_uppercase() {
+        CLASS_UPPER
+    } else if c.is_numeric() {
+        CLASS_NUMBER
+    } else if c.is_alphabetic() {
+        CLASS_LOWER
+    } else {
+        CLASS_NON_WORD
+    }
+}
+
+#[inline]
+fn boundary_bonus(
+    prev_class: u8,
+    cur_class: u8,
+    prev_is_path_sep: bool,
+    at_start: bool,
+    config: Config,
+) -> u8 {
+    let mut b: u8 = if cur_class >= CLASS_LOWER {
+        if at_start {
+            if config.path_mode {
+                BONUS_PATH_SEP
+            } else {
+                BONUS_BOUNDARY_WHITE
+            }
+        } else if prev_class == CLASS_WHITE {
+            BONUS_BOUNDARY_WHITE
+        } else if prev_class == CLASS_DELIMITER {
+            if config.path_mode && prev_is_path_sep {
+                BONUS_PATH_SEP
+            } else {
+                BONUS_BOUNDARY_DELIMITER
+            }
+        } else if prev_class == CLASS_NON_WORD {
+            BONUS_BOUNDARY
+        } else if prev_class == CLASS_LOWER && cur_class == CLASS_UPPER {
+            BONUS_CAMEL123
+        } else if prev_class != CLASS_NUMBER && cur_class == CLASS_NUMBER {
+            BONUS_CAMEL123
+        } else {
+            0
+        }
+    } else if at_start || prev_class == CLASS_WHITE {
+        BONUS_BOUNDARY
+    } else {
+        0
+    };
+
+    if at_start && config.prefer_prefix {
+        b += BONUS_PREFIX;
+    }
+    b
+}
+
+#[inline]
+fn find_filename_start_ascii(h: &[u8]) -> usize {
+    let mut i = h.len();
+    while i > 0 {
+        i -= 1;
+        let b = h[i];
+        if b == b'/' || b == b'\\' {
+            return i + 1;
+        }
+    }
+    0
+}
+
+#[inline]
+fn find_filename_start_unicode(h: &[char]) -> usize {
+    let mut i = h.len();
+    while i > 0 {
+        i -= 1;
+        let c = h[i];
+        if c == '/' || c == '\\' {
+            return i + 1;
+        }
+    }
+    0
+}
+
+#[inline]
+fn ascii_bonus_at(h: &[u8], idx: usize, filename_start: usize, config: Config) -> u8 {
+    let cur = h[idx];
+    let cur_class = ascii_class(cur);
+    let (prev_class, prev_sep, at_start) = if idx == 0 {
+        (CLASS_WHITE, false, true)
+    } else {
+        let p = h[idx - 1];
+        (ascii_class(p), p == b'/' || p == b'\\', false)
+    };
+    let mut b = boundary_bonus(prev_class, cur_class, prev_sep, at_start, config);
+    if config.path_mode && idx >= filename_start {
+        b += BONUS_FILENAME;
+        if idx == filename_start {
+            b += BONUS_FILENAME_START;
+        }
+    }
+    b
+}
+
+#[inline]
+fn unicode_bonus_at(h: &[char], idx: usize, filename_start: usize, config: Config) -> u8 {
+    let cur = h[idx];
+    let cur_class = unicode_class(cur);
+    let (prev_class, prev_sep, at_start) = if idx == 0 {
+        (CLASS_WHITE, false, true)
+    } else {
+        let p = h[idx - 1];
+        (unicode_class(p), p == '/' || p == '\\', false)
+    };
+    let mut b = boundary_bonus(prev_class, cur_class, prev_sep, at_start, config);
+    if config.path_mode && idx >= filename_start {
+        b += BONUS_FILENAME;
+        if idx == filename_start {
+            b += BONUS_FILENAME_START;
+        }
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// ASCII byte equality helpers
+// ---------------------------------------------------------------------------
+
+/// Checks whether ASCII haystack byte `hb` matches pre-lowercased needle byte
+/// `nb_lower` case-insensitively.
+#[inline]
+fn ascii_eq_ci(hb: u8, nb_lower: u8) -> bool {
+    if nb_lower >= b'a' && nb_lower <= b'z' {
+        (hb | 0x20) == nb_lower
+    } else {
+        hb == nb_lower
+    }
+}
+
+/// Fast byte-level subsequence prefilter returning the tight inclusive window
+/// `(min_start, max_end)` that contains all valid alignments of `n_match` in
+/// `h`.
+///
+/// When `ignore_case` is `true`, `n_match` must already be ASCII-lowercased.
+#[inline]
+fn ascii_prefilter_window(h: &[u8], n_match: &[u8], ignore_case: bool) -> Option<(usize, usize)> {
+    let h_len = h.len();
+    let n_len = n_match.len();
+    if n_len == 0 || n_len > h_len {
+        return None;
+    }
+
+    let first = n_match[0];
+    let mut j = 0;
+
+    if ignore_case {
+        // Locate earliest occurrence of needle[0].
+        if first >= b'a' && first <= b'z' {
+            while j < h_len && (h[j] | 0x20) != first {
+                j += 1;
+            }
+        } else {
+            while j < h_len && h[j] != first {
+                j += 1;
+            }
+        }
+        if j >= h_len {
+            return None;
+        }
+        let min_start = j;
+        j += 1;
+
+        // Verify remaining needle bytes exist in order.
+        let mut ni = 1;
+        while ni < n_len {
+            let nb = n_match[ni];
+            if nb >= b'a' && nb <= b'z' {
+                while j < h_len && (h[j] | 0x20) != nb {
+                    j += 1;
+                }
+            } else {
+                while j < h_len && h[j] != nb {
+                    j += 1;
+                }
+            }
+            if j >= h_len {
+                return None;
+            }
+            j += 1;
+            ni += 1;
+        }
+
+        // Scan backwards for latest occurrence of needle[n_len - 1].
+        let last = n_match[n_len - 1];
+        let mut max_end = h_len - 1;
+        if last >= b'a' && last <= b'z' {
+            while max_end > min_start && (h[max_end] | 0x20) != last {
+                max_end -= 1;
+            }
+        } else {
+            while max_end > min_start && h[max_end] != last {
+                max_end -= 1;
+            }
+        }
+        Some((min_start, max_end))
+    } else {
+        while j < h_len && h[j] != first {
+            j += 1;
+        }
+        if j >= h_len {
+            return None;
+        }
+        let min_start = j;
+        j += 1;
+
+        let mut ni = 1;
+        while ni < n_len {
+            let nb = n_match[ni];
+            while j < h_len && h[j] != nb {
+                j += 1;
+            }
+            if j >= h_len {
+                return None;
+            }
+            j += 1;
+            ni += 1;
+        }
+
+        let last = n_match[n_len - 1];
+        let mut max_end = h_len - 1;
+        while max_end > min_start && h[max_end] != last {
+            max_end -= 1;
+        }
+        Some((min_start, max_end))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ASCII fuzzy Smith-Waterman DP
+// ---------------------------------------------------------------------------
+
+fn fuzzy_ascii_core(
+    h: &[u8],
+    n_orig: &[u8],
+    n_match: &[u8],
+    ignore_case: bool,
+    config: Config,
+    scratch: &mut DpBuffers,
+    indices: Option<&mut Vec<u32>>,
+) -> Option<u32> {
+    let m = n_match.len();
+    if m == 0 {
+        return Some(0);
+    }
+
+    let (start, end) = match ascii_prefilter_window(h, n_match, ignore_case) {
+        Some(win) => win,
+        None => return None,
+    };
+
+    let filename_start = if config.path_mode {
+        find_filename_start_ascii(h)
+    } else {
+        0
+    };
+
+    // Fast path for single-character needles (no DP table needed).
+    if m == 1 {
+        let nb = n_match[0];
+        let nb_orig = n_orig[0];
+        let mut best_score = NEG_INF;
+        let mut best_idx = start;
+        let mut idx = start;
+        while idx <= end {
+            let hb = h[idx];
+            let matched = if ignore_case {
+                ascii_eq_ci(hb, nb)
+            } else {
+                hb == nb
+            };
+            if matched {
+                let bj = ascii_bonus_at(h, idx, filename_start, config) as i32;
+                let exact = if hb == nb_orig { 1 } else { 0 };
+                let score = SCORE_MATCH + bj * BONUS_FIRST_CHAR_MULTIPLIER + exact;
+                if score > best_score {
+                    best_score = score;
+                    best_idx = idx;
+                }
+            }
+            idx += 1;
+        }
+        if let Some(out) = indices {
+            out.push(best_idx as u32);
+        }
+        return Some(if best_score > 1 { best_score as u32 } else { 1 });
+    }
+
+    let w = end - start + 1;
+    scratch.ensure_row_cap(w);
+
+    // Precompute positional bonuses across [start..=end].
+    let mut prev_class = if start == 0 {
+        CLASS_WHITE
+    } else {
+        ascii_class(h[start - 1])
+    };
+    let mut prev_sep = start > 0 && (h[start - 1] == b'/' || h[start - 1] == b'\\');
+
+    let mut col = 0;
+    while col < w {
+        let abs_idx = start + col;
+        let cur = h[abs_idx];
+        let cur_class = ascii_class(cur);
+        let mut b = boundary_bonus(prev_class, cur_class, prev_sep, abs_idx == 0, config);
+        if config.path_mode && abs_idx >= filename_start {
+            b += BONUS_FILENAME;
+            if abs_idx == filename_start {
+                b += BONUS_FILENAME_START;
+            }
+        }
+        scratch.bonuses[col] = b;
+        prev_class = cur_class;
+        prev_sep = cur == b'/' || cur == b'\\';
+        col += 1;
+    }
+
+    let want_indices = indices.is_some();
+    let trace_cells = m.saturating_mul(w);
+    let record_trace = want_indices && trace_cells <= MAX_TRACE_CELLS;
+    if record_trace {
+        scratch.ensure_trace_cap(trace_cells);
+    }
+
+    // Row 0: match needle[0] across j in 0..=(w - m).
+    let n0 = n_match[0];
+    let n0_orig = n_orig[0];
+    let mut left_m = NEG_INF;
+    let mut left_g = NEG_INF;
+    let j0_end = w - m;
+    let mut j = 0;
+    while j <= j0_end {
+        let from_m = if left_m > NEG_INF {
+            left_m - PENALTY_GAP_START
+        } else {
+            NEG_INF
+        };
+        let from_g = if left_g > NEG_INF {
+            left_g - PENALTY_GAP_EXTENSION
+        } else {
+            NEG_INF
+        };
+        let (cur_g, gap_flag) = if from_g > from_m {
+            (from_g, TRACE_GAP_EXTEND)
+        } else {
+            (from_m, 0u8)
+        };
+
+        let hb = h[start + j];
+        let matched = if ignore_case {
+            ascii_eq_ci(hb, n0)
+        } else {
+            hb == n0
+        };
+        let (cur_m, cur_b) = if matched {
+            let bj = scratch.bonuses[j];
+            let exact = if hb == n0_orig { 1 } else { 0 };
+            (
+                SCORE_MATCH + (bj as i32) * BONUS_FIRST_CHAR_MULTIPLIER + exact,
+                bj,
+            )
+        } else {
+            (NEG_INF, 0u8)
+        };
+
+        if record_trace {
+            scratch.trace[j] = gap_flag;
+        }
+        scratch.m_row[j] = cur_m;
+        scratch.g_row[j] = cur_g;
+        scratch.b_row[j] = cur_b;
+        left_m = cur_m;
+        left_g = cur_g;
+        j += 1;
+    }
+
+    // Rows 1..m.
+    let mut i = 1;
+    while i < m {
+        let ni = n_match[i];
+        let ni_orig = n_orig[i];
+        let row_off = i * w;
+        let j_end = w - (m - i);
+
+        let mut diag_m = scratch.m_row[i - 1];
+        let mut diag_g = scratch.g_row[i - 1];
+        let mut diag_b = scratch.b_row[i - 1];
+        let mut row_left_m = NEG_INF;
+        let mut row_left_g = NEG_INF;
+
+        let mut col_j = i;
+        while col_j <= j_end {
+            let from_m = if row_left_m > NEG_INF {
+                row_left_m - PENALTY_GAP_START
+            } else {
+                NEG_INF
+            };
+            let from_g = if row_left_g > NEG_INF {
+                row_left_g - PENALTY_GAP_EXTENSION
+            } else {
+                NEG_INF
+            };
+            let (cur_g, gap_flag) = if from_g > from_m {
+                (from_g, TRACE_GAP_EXTEND)
+            } else {
+                (from_m, 0u8)
+            };
+
+            let hb = h[start + col_j];
+            let matched = if ignore_case {
+                ascii_eq_ci(hb, ni)
+            } else {
+                hb == ni
+            };
+
+            let mut cur_m = NEG_INF;
+            let mut cur_b: u8 = 0;
+            let mut match_flag: u8 = 0;
+
+            if matched {
+                let bj = scratch.bonuses[col_j] as i32;
+                let exact = if hb == ni_orig { 1 } else { 0 };
+
+                let mut s_consec = NEG_INF;
+                let mut cb = bj;
+                if diag_m > NEG_INF {
+                    let prev_b = diag_b as i32;
+                    cb = if prev_b > bj { prev_b } else { bj };
+                    if BONUS_CONSECUTIVE > cb {
+                        cb = BONUS_CONSECUTIVE;
+                    }
+                    s_consec = diag_m + SCORE_MATCH + cb + exact;
+                }
+
+                let s_gap = if diag_g > NEG_INF {
+                    diag_g + SCORE_MATCH + bj + exact
+                } else {
+                    NEG_INF
+                };
+
+                if s_consec >= s_gap && s_consec > NEG_INF {
+                    cur_m = s_consec;
+                    cur_b = cb as u8;
+                    match_flag = TRACE_MATCH_CONSEC;
+                } else if s_gap > NEG_INF {
+                    cur_m = s_gap;
+                    cur_b = bj as u8;
+                }
+            }
+
+            if record_trace {
+                scratch.trace[row_off + col_j] = match_flag | gap_flag;
+            }
+
+            let old_m = scratch.m_row[col_j];
+            let old_g = scratch.g_row[col_j];
+            let old_b = scratch.b_row[col_j];
+
+            scratch.m_row[col_j] = cur_m;
+            scratch.g_row[col_j] = cur_g;
+            scratch.b_row[col_j] = cur_b;
+
+            diag_m = old_m;
+            diag_g = old_g;
+            diag_b = old_b;
+            row_left_m = cur_m;
+            row_left_g = cur_g;
+            col_j += 1;
+        }
+
+        i += 1;
+    }
+
+    // Best ending position in the final row.
+    let mut best_score = NEG_INF;
+    let mut best_j = m - 1;
+    let mut k = m - 1;
+    while k < w {
+        let s = scratch.m_row[k];
+        if s > best_score {
+            best_score = s;
+            best_j = k;
+        }
+        k += 1;
+    }
+
+    if best_score <= NEG_INF {
+        return None;
+    }
+
+    if let Some(out) = indices {
+        let base_len = out.len();
+        if record_trace {
+            let mut ti = m - 1;
+            let mut tj = best_j;
+            let mut in_gap = false;
+            loop {
+                if !in_gap {
+                    out.push((start + tj) as u32);
+                    if ti == 0 {
+                        break;
+                    }
+                    let flags = scratch.trace[ti * w + tj];
+                    ti -= 1;
+                    tj -= 1;
+                    if (flags & TRACE_MATCH_CONSEC) == 0 {
+                        in_gap = true;
+                    }
+                } else {
+                    let flags = scratch.trace[ti * w + tj];
+                    tj -= 1;
+                    if (flags & TRACE_GAP_EXTEND) == 0 {
+                        in_gap = false;
+                    }
+                }
+            }
+            out[base_len..].reverse();
+        } else {
+            // Greedy fallback for pathologically huge M*W inputs.
+            let mut scan = start;
+            let mut ni = 0;
+            while ni < m && scan <= end {
+                let nb = n_match[ni];
+                let matched = if ignore_case {
+                    ascii_eq_ci(h[scan], nb)
+                } else {
+                    h[scan] == nb
+                };
+                if matched {
+                    out.push(scan as u32);
+                    ni += 1;
+                }
+                scan += 1;
+            }
+        }
+    }
+
+    Some(if best_score > 1 { best_score as u32 } else { 1 })
+}
+
+// ---------------------------------------------------------------------------
+// Unicode fuzzy Smith-Waterman DP
+// ---------------------------------------------------------------------------
+
+fn unicode_prefilter_window(h_cmp: &[char], n_cmp: &[char]) -> Option<(usize, usize)> {
+    let h_len = h_cmp.len();
+    let n_len = n_cmp.len();
+    if n_len == 0 || n_len > h_len {
+        return None;
+    }
+
+    let first = n_cmp[0];
+    let mut j = 0;
+    while j < h_len && h_cmp[j] != first {
+        j += 1;
+    }
+    if j >= h_len {
+        return None;
+    }
+    let min_start = j;
+    j += 1;
+
+    let mut ni = 1;
+    while ni < n_len {
+        let nc = n_cmp[ni];
+        while j < h_len && h_cmp[j] != nc {
+            j += 1;
+        }
+        if j >= h_len {
+            return None;
+        }
+        j += 1;
+        ni += 1;
+    }
+
+    let last = n_cmp[n_len - 1];
+    let mut max_end = h_len - 1;
+    while max_end > min_start && h_cmp[max_end] != last {
+        max_end -= 1;
+    }
+    Some((min_start, max_end))
+}
+
+fn fuzzy_unicode_core(
+    h_orig: &[char],
+    h_cmp: &[char],
+    n_orig: &[char],
+    n_cmp: &[char],
+    config: Config,
+    scratch: &mut DpBuffers,
+    indices: Option<&mut Vec<u32>>,
+) -> Option<u32> {
+    let m = n_cmp.len();
+    if m == 0 {
+        return Some(0);
+    }
+
+    let (start, end) = match unicode_prefilter_window(h_cmp, n_cmp) {
+        Some(win) => win,
+        None => return None,
+    };
+
+    let filename_start = if config.path_mode {
+        find_filename_start_unicode(h_orig)
+    } else {
+        0
+    };
+
+    if m == 1 {
+        let nc = n_cmp[0];
+        let nc_orig = n_orig[0];
+        let mut best_score = NEG_INF;
+        let mut best_idx = start;
+        let mut idx = start;
+        while idx <= end {
+            if h_cmp[idx] == nc {
+                let bj = unicode_bonus_at(h_orig, idx, filename_start, config) as i32;
+                let exact = if h_orig[idx] == nc_orig { 1 } else { 0 };
+                let score = SCORE_MATCH + bj * BONUS_FIRST_CHAR_MULTIPLIER + exact;
+                if score > best_score {
+                    best_score = score;
+                    best_idx = idx;
+                }
+            }
+            idx += 1;
+        }
+        if let Some(out) = indices {
+            out.push(best_idx as u32);
+        }
+        return Some(if best_score > 1 { best_score as u32 } else { 1 });
+    }
+
+    let w = end - start + 1;
+    scratch.ensure_row_cap(w);
+
+    let mut prev_class = if start == 0 {
+        CLASS_WHITE
+    } else {
+        unicode_class(h_orig[start - 1])
+    };
+    let mut prev_sep = start > 0 && (h_orig[start - 1] == '/' || h_orig[start - 1] == '\\');
+
+    let mut col = 0;
+    while col < w {
+        let abs_idx = start + col;
+        let cur = h_orig[abs_idx];
+        let cur_class = unicode_class(cur);
+        let mut b = boundary_bonus(prev_class, cur_class, prev_sep, abs_idx == 0, config);
+        if config.path_mode && abs_idx >= filename_start {
+            b += BONUS_FILENAME;
+            if abs_idx == filename_start {
+                b += BONUS_FILENAME_START;
+            }
+        }
+        scratch.bonuses[col] = b;
+        prev_class = cur_class;
+        prev_sep = cur == '/' || cur == '\\';
+        col += 1;
+    }
+
+    let want_indices = indices.is_some();
+    let trace_cells = m.saturating_mul(w);
+    let record_trace = want_indices && trace_cells <= MAX_TRACE_CELLS;
+    if record_trace {
+        scratch.ensure_trace_cap(trace_cells);
+    }
+
+    let n0 = n_cmp[0];
+    let n0_orig = n_orig[0];
+    let mut left_m = NEG_INF;
+    let mut left_g = NEG_INF;
+    let j0_end = w - m;
+    let mut j = 0;
+    while j <= j0_end {
+        let from_m = if left_m > NEG_INF {
+            left_m - PENALTY_GAP_START
+        } else {
+            NEG_INF
+        };
+        let from_g = if left_g > NEG_INF {
+            left_g - PENALTY_GAP_EXTENSION
+        } else {
+            NEG_INF
+        };
+        let (cur_g, gap_flag) = if from_g > from_m {
+            (from_g, TRACE_GAP_EXTEND)
+        } else {
+            (from_m, 0u8)
+        };
+
+        let (cur_m, cur_b) = if h_cmp[start + j] == n0 {
+            let bj = scratch.bonuses[j];
+            let exact = if h_orig[start + j] == n0_orig { 1 } else { 0 };
+            (
+                SCORE_MATCH + (bj as i32) * BONUS_FIRST_CHAR_MULTIPLIER + exact,
+                bj,
+            )
+        } else {
+            (NEG_INF, 0u8)
+        };
+
+        if record_trace {
+            scratch.trace[j] = gap_flag;
+        }
+        scratch.m_row[j] = cur_m;
+        scratch.g_row[j] = cur_g;
+        scratch.b_row[j] = cur_b;
+        left_m = cur_m;
+        left_g = cur_g;
+        j += 1;
+    }
+
+    let mut i = 1;
+    while i < m {
+        let ni = n_cmp[i];
+        let ni_orig = n_orig[i];
+        let row_off = i * w;
+        let j_end = w - (m - i);
+
+        let mut diag_m = scratch.m_row[i - 1];
+        let mut diag_g = scratch.g_row[i - 1];
+        let mut diag_b = scratch.b_row[i - 1];
+        let mut row_left_m = NEG_INF;
+        let mut row_left_g = NEG_INF;
+
+        let mut col_j = i;
+        while col_j <= j_end {
+            let from_m = if row_left_m > NEG_INF {
+                row_left_m - PENALTY_GAP_START
+            } else {
+                NEG_INF
+            };
+            let from_g = if row_left_g > NEG_INF {
+                row_left_g - PENALTY_GAP_EXTENSION
+            } else {
+                NEG_INF
+            };
+            let (cur_g, gap_flag) = if from_g > from_m {
+                (from_g, TRACE_GAP_EXTEND)
+            } else {
+                (from_m, 0u8)
+            };
+
+            let mut cur_m = NEG_INF;
+            let mut cur_b: u8 = 0;
+            let mut match_flag: u8 = 0;
+
+            if h_cmp[start + col_j] == ni {
+                let bj = scratch.bonuses[col_j] as i32;
+                let exact = if h_orig[start + col_j] == ni_orig {
+                    1
+                } else {
+                    0
+                };
+
+                let mut s_consec = NEG_INF;
+                let mut cb = bj;
+                if diag_m > NEG_INF {
+                    let prev_b = diag_b as i32;
+                    cb = if prev_b > bj { prev_b } else { bj };
+                    if BONUS_CONSECUTIVE > cb {
+                        cb = BONUS_CONSECUTIVE;
+                    }
+                    s_consec = diag_m + SCORE_MATCH + cb + exact;
+                }
+
+                let s_gap = if diag_g > NEG_INF {
+                    diag_g + SCORE_MATCH + bj + exact
+                } else {
+                    NEG_INF
+                };
+
+                if s_consec >= s_gap && s_consec > NEG_INF {
+                    cur_m = s_consec;
+                    cur_b = cb as u8;
+                    match_flag = TRACE_MATCH_CONSEC;
+                } else if s_gap > NEG_INF {
+                    cur_m = s_gap;
+                    cur_b = bj as u8;
+                }
+            }
+
+            if record_trace {
+                scratch.trace[row_off + col_j] = match_flag | gap_flag;
+            }
+
+            let old_m = scratch.m_row[col_j];
+            let old_g = scratch.g_row[col_j];
+            let old_b = scratch.b_row[col_j];
+
+            scratch.m_row[col_j] = cur_m;
+            scratch.g_row[col_j] = cur_g;
+            scratch.b_row[col_j] = cur_b;
+
+            diag_m = old_m;
+            diag_g = old_g;
+            diag_b = old_b;
+            row_left_m = cur_m;
+            row_left_g = cur_g;
+            col_j += 1;
+        }
+
+        i += 1;
+    }
+
+    let mut best_score = NEG_INF;
+    let mut best_j = m - 1;
+    let mut k = m - 1;
+    while k < w {
+        let s = scratch.m_row[k];
+        if s > best_score {
+            best_score = s;
+            best_j = k;
+        }
+        k += 1;
+    }
+
+    if best_score <= NEG_INF {
+        return None;
+    }
+
+    if let Some(out) = indices {
+        let base_len = out.len();
+        if record_trace {
+            let mut ti = m - 1;
+            let mut tj = best_j;
+            let mut in_gap = false;
+            loop {
+                if !in_gap {
+                    out.push((start + tj) as u32);
+                    if ti == 0 {
+                        break;
+                    }
+                    let flags = scratch.trace[ti * w + tj];
+                    ti -= 1;
+                    tj -= 1;
+                    if (flags & TRACE_MATCH_CONSEC) == 0 {
+                        in_gap = true;
+                    }
+                } else {
+                    let flags = scratch.trace[ti * w + tj];
+                    tj -= 1;
+                    if (flags & TRACE_GAP_EXTEND) == 0 {
+                        in_gap = false;
+                    }
+                }
+            }
+            out[base_len..].reverse();
+        } else {
+            let mut scan = start;
+            let mut ni = 0;
+            while ni < m && scan <= end {
+                if h_cmp[scan] == n_cmp[ni] {
+                    out.push(scan as u32);
+                    ni += 1;
+                }
+                scan += 1;
+            }
+        }
+    }
+
+    Some(if best_score > 1 { best_score as u32 } else { 1 })
+}
+
+// ---------------------------------------------------------------------------
+// Contiguous match helpers (Substring, Prefix, Suffix, Exact)
+// ---------------------------------------------------------------------------
+
+fn score_contiguous_ascii(
+    h: &[u8],
+    n_orig: &[u8],
+    pos: usize,
+    filename_start: usize,
+    config: Config,
+) -> u32 {
+    let m = n_orig.len();
+    if m == 0 {
+        return 0;
+    }
+    let b0 = ascii_bonus_at(h, pos, filename_start, config) as i32;
+    let exact0 = if h[pos] == n_orig[0] { 1 } else { 0 };
+    let mut score = SCORE_MATCH + b0 * BONUS_FIRST_CHAR_MULTIPLIER + exact0;
+    let mut run_bonus = b0;
+
+    let mut i = 1;
+    while i < m {
+        let bj = ascii_bonus_at(h, pos + i, filename_start, config) as i32;
+        if bj > run_bonus {
+            run_bonus = bj;
+        }
+        if BONUS_CONSECUTIVE > run_bonus {
+            run_bonus = BONUS_CONSECUTIVE;
+        }
+        let exact = if h[pos + i] == n_orig[i] { 1 } else { 0 };
+        score += SCORE_MATCH + run_bonus + exact;
+        i += 1;
+    }
+    if score > 1 { score as u32 } else { 1 }
+}
+
+fn score_contiguous_unicode(
+    h_orig: &[char],
+    n_orig: &[char],
+    pos: usize,
+    filename_start: usize,
+    config: Config,
+) -> u32 {
+    let m = n_orig.len();
+    if m == 0 {
+        return 0;
+    }
+    let b0 = unicode_bonus_at(h_orig, pos, filename_start, config) as i32;
+    let exact0 = if h_orig[pos] == n_orig[0] { 1 } else { 0 };
+    let mut score = SCORE_MATCH + b0 * BONUS_FIRST_CHAR_MULTIPLIER + exact0;
+    let mut run_bonus = b0;
+
+    let mut i = 1;
+    while i < m {
+        let bj = unicode_bonus_at(h_orig, pos + i, filename_start, config) as i32;
+        if bj > run_bonus {
+            run_bonus = bj;
+        }
+        if BONUS_CONSECUTIVE > run_bonus {
+            run_bonus = BONUS_CONSECUTIVE;
+        }
+        let exact = if h_orig[pos + i] == n_orig[i] { 1 } else { 0 };
+        score += SCORE_MATCH + run_bonus + exact;
+        i += 1;
+    }
+    if score > 1 { score as u32 } else { 1 }
+}
+
+#[inline]
+fn ascii_slice_eq(h: &[u8], pos: usize, n_match: &[u8], ignore_case: bool) -> bool {
+    let m = n_match.len();
+    if ignore_case {
+        let mut i = 0;
+        while i < m {
+            if !ascii_eq_ci(h[pos + i], n_match[i]) {
+                return false;
+            }
+            i += 1;
+        }
+    } else {
+        let mut i = 0;
+        while i < m {
+            if h[pos + i] != n_match[i] {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
+#[inline]
+fn push_contiguous_indices(pos: usize, len: usize, out: &mut Vec<u32>) {
+    let mut i = 0;
+    while i < len {
+        out.push((pos + i) as u32);
+        i += 1;
+    }
+}
+
+fn match_contiguous_ascii(
+    kind: AtomKind,
+    h: &[u8],
+    n_orig: &[u8],
+    n_match: &[u8],
+    ignore_case: bool,
+    config: Config,
+    indices: Option<&mut Vec<u32>>,
+) -> Option<u32> {
+    let h_len = h.len();
+    let m = n_match.len();
+    if m == 0 {
+        if kind == AtomKind::Exact {
+            return if h_len == 0 { Some(0) } else { None };
+        }
+        return Some(0);
+    }
+    if m > h_len {
+        return None;
+    }
+
+    let filename_start = if config.path_mode {
+        find_filename_start_ascii(h)
+    } else {
+        0
+    };
+
+    match kind {
+        AtomKind::Exact => {
+            if h_len != m || !ascii_slice_eq(h, 0, n_match, ignore_case) {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(0, m, out);
+            }
+            Some(score_contiguous_ascii(h, n_orig, 0, filename_start, config))
+        }
+        AtomKind::Prefix => {
+            if !ascii_slice_eq(h, 0, n_match, ignore_case) {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(0, m, out);
+            }
+            Some(score_contiguous_ascii(h, n_orig, 0, filename_start, config))
+        }
+        AtomKind::Suffix => {
+            let pos = h_len - m;
+            if !ascii_slice_eq(h, pos, n_match, ignore_case) {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(pos, m, out);
+            }
+            Some(score_contiguous_ascii(
+                h,
+                n_orig,
+                pos,
+                filename_start,
+                config,
+            ))
+        }
+        AtomKind::Substring => {
+            let first = n_match[0];
+            let last_pos = h_len - m;
+            let mut best_score: u32 = 0;
+            let mut best_pos: usize = 0;
+            let mut found = false;
+            let mut pos = 0;
+
+            while pos <= last_pos {
+                let first_ok = if ignore_case {
+                    ascii_eq_ci(h[pos], first)
+                } else {
+                    h[pos] == first
+                };
+                if first_ok && ascii_slice_eq(h, pos, n_match, ignore_case) {
+                    let s = score_contiguous_ascii(h, n_orig, pos, filename_start, config);
+                    if !found || s > best_score {
+                        found = true;
+                        best_score = s;
+                        best_pos = pos;
+                    }
+                }
+                pos += 1;
+            }
+
+            if !found {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(best_pos, m, out);
+            }
+            Some(best_score)
+        }
+        AtomKind::Fuzzy => None,
+    }
+}
+
+fn match_contiguous_unicode(
+    kind: AtomKind,
+    h_orig: &[char],
+    h_cmp: &[char],
+    n_orig: &[char],
+    n_cmp: &[char],
+    config: Config,
+    indices: Option<&mut Vec<u32>>,
+) -> Option<u32> {
+    let h_len = h_cmp.len();
+    let m = n_cmp.len();
+    if m == 0 {
+        if kind == AtomKind::Exact {
+            return if h_len == 0 { Some(0) } else { None };
+        }
+        return Some(0);
+    }
+    if m > h_len {
+        return None;
+    }
+
+    let filename_start = if config.path_mode {
+        find_filename_start_unicode(h_orig)
+    } else {
+        0
+    };
+
+    match kind {
+        AtomKind::Exact => {
+            if h_len != m || h_cmp != n_cmp {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(0, m, out);
+            }
+            Some(score_contiguous_unicode(
+                h_orig,
+                n_orig,
+                0,
+                filename_start,
+                config,
+            ))
+        }
+        AtomKind::Prefix => {
+            if &h_cmp[0..m] != n_cmp {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(0, m, out);
+            }
+            Some(score_contiguous_unicode(
+                h_orig,
+                n_orig,
+                0,
+                filename_start,
+                config,
+            ))
+        }
+        AtomKind::Suffix => {
+            let pos = h_len - m;
+            if &h_cmp[pos..h_len] != n_cmp {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(pos, m, out);
+            }
+            Some(score_contiguous_unicode(
+                h_orig,
+                n_orig,
+                pos,
+                filename_start,
+                config,
+            ))
+        }
+        AtomKind::Substring => {
+            let first = n_cmp[0];
+            let last_pos = h_len - m;
+            let mut best_score: u32 = 0;
+            let mut best_pos: usize = 0;
+            let mut found = false;
+            let mut pos = 0;
+
+            while pos <= last_pos {
+                if h_cmp[pos] == first && &h_cmp[pos..pos + m] == n_cmp {
+                    let s = score_contiguous_unicode(h_orig, n_orig, pos, filename_start, config);
+                    if !found || s > best_score {
+                        found = true;
+                        best_score = s;
+                        best_pos = pos;
+                    }
+                }
+                pos += 1;
+            }
+
+            if !found {
+                return None;
+            }
+            if let Some(out) = indices {
+                push_contiguous_indices(best_pos, m, out);
+            }
+            Some(best_score)
+        }
+        AtomKind::Fuzzy => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public crate-internal entry points used by `Matcher`
+// ---------------------------------------------------------------------------
+
+/// Matches a raw `needle` against `haystack` using fuzzy alignment.
+pub(crate) fn match_raw_fuzzy(
+    haystack: &str,
+    needle: &str,
+    config: Config,
+    scratch: &mut Scratch,
+    indices: Option<&mut Vec<u32>>,
+) -> Option<u32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.is_empty() {
+        return None;
+    }
+
+    let ignore_case = config.case_matching.should_ignore_case(needle);
+
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h_bytes = haystack.as_bytes();
+        let n_orig = needle.as_bytes();
+        if ignore_case {
+            scratch.text.needle_ascii.clear();
+            let mut i = 0;
+            while i < n_orig.len() {
+                scratch
+                    .text
+                    .needle_ascii
+                    .push(n_orig[i].to_ascii_lowercase());
+                i += 1;
+            }
+            return fuzzy_ascii_core(
+                h_bytes,
+                n_orig,
+                scratch.text.needle_ascii.as_slice(),
+                true,
+                config,
+                &mut scratch.dp,
+                indices,
+            );
+        } else {
+            return fuzzy_ascii_core(
+                h_bytes,
+                n_orig,
+                n_orig,
+                false,
+                config,
+                &mut scratch.dp,
+                indices,
+            );
+        }
+    }
+
+    // Unicode path: populate scratch char buffers with zero steady-state
+    // allocations.
+    fill_unicode_haystack(haystack, ignore_case, &mut scratch.text);
+    scratch.text.needle_chars.clear();
+    scratch.text.needle_lower.clear();
+    for c in needle.chars() {
+        scratch.text.needle_chars.push(c);
+        if ignore_case {
+            scratch.text.needle_lower.push(fold_char_lower(c));
+        }
+    }
+
+    let h_orig = scratch.text.haystack_chars.as_slice();
+    let n_orig = scratch.text.needle_chars.as_slice();
+    let h_cmp = if ignore_case {
+        scratch.text.haystack_lower.as_slice()
+    } else {
+        h_orig
+    };
+    let n_cmp = if ignore_case {
+        scratch.text.needle_lower.as_slice()
+    } else {
+        n_orig
+    };
+    fuzzy_unicode_core(
+        h_orig,
+        h_cmp,
+        n_orig,
+        n_cmp,
+        config,
+        &mut scratch.dp,
+        indices,
+    )
+}
+
+/// Matches a precompiled [`Atom`] against `haystack` (ignoring
+/// `atom.is_negative()`).
+pub(crate) fn match_atom_positive(
+    haystack: &str,
+    atom: &Atom,
+    config: Config,
+    scratch: &mut Scratch,
+    indices: Option<&mut Vec<u32>>,
+) -> Option<u32> {
+    let needle = atom.needle();
+    let kind = atom.kind();
+
+    if needle.is_empty() {
+        if kind == AtomKind::Exact {
+            return if haystack.is_empty() { Some(0) } else { None };
+        }
+        return Some(0);
+    }
+    if haystack.is_empty() {
+        return None;
+    }
+
+    let ignore_case = atom.ignore_case();
+
+    if haystack.is_ascii() && atom.is_ascii() {
+        let h_bytes = haystack.as_bytes();
+        let n_orig = needle.as_bytes();
+        let n_match = if ignore_case {
+            atom.needle_ascii_lower.as_slice()
+        } else {
+            n_orig
+        };
+        if kind == AtomKind::Fuzzy {
+            return fuzzy_ascii_core(
+                h_bytes,
+                n_orig,
+                n_match,
+                ignore_case,
+                config,
+                &mut scratch.dp,
+                indices,
+            );
+        } else {
+            return match_contiguous_ascii(
+                kind,
+                h_bytes,
+                n_orig,
+                n_match,
+                ignore_case,
+                config,
+                indices,
+            );
+        }
+    }
+
+    // Unicode fallback (either haystack or atom is non-ASCII).
+    fill_unicode_haystack(haystack, ignore_case, &mut scratch.text);
+
+    if atom.is_ascii() {
+        scratch.text.needle_chars.clear();
+        scratch.text.needle_lower.clear();
+        for c in needle.chars() {
+            scratch.text.needle_chars.push(c);
+            if ignore_case {
+                scratch.text.needle_lower.push(fold_char_lower(c));
+            }
+        }
+    }
+
+    let h_orig = scratch.text.haystack_chars.as_slice();
+    let h_cmp = if ignore_case {
+        scratch.text.haystack_lower.as_slice()
+    } else {
+        h_orig
+    };
+
+    let (n_orig, n_cmp) = if atom.is_ascii() {
+        let orig = scratch.text.needle_chars.as_slice();
+        let cmp = if ignore_case {
+            scratch.text.needle_lower.as_slice()
+        } else {
+            orig
+        };
+        (orig, cmp)
+    } else {
+        let orig = atom.needle_chars.as_slice();
+        let cmp = if ignore_case {
+            atom.needle_chars_lower.as_slice()
+        } else {
+            orig
+        };
+        (orig, cmp)
+    };
+
+    if kind == AtomKind::Fuzzy {
+        fuzzy_unicode_core(
+            h_orig,
+            h_cmp,
+            n_orig,
+            n_cmp,
+            config,
+            &mut scratch.dp,
+            indices,
+        )
+    } else {
+        match_contiguous_unicode(kind, h_orig, h_cmp, n_orig, n_cmp, config, indices)
+    }
+}
+
+#[inline]
+fn fill_unicode_haystack(haystack: &str, ignore_case: bool, text: &mut TextBuffers) {
+    text.haystack_chars.clear();
+    text.haystack_lower.clear();
+    for c in haystack.chars() {
+        text.haystack_chars.push(c);
+        if ignore_case {
+            text.haystack_lower.push(fold_char_lower(c));
+        }
+    }
+}

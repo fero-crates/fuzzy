@@ -1,0 +1,432 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use fuzzy::{
+    AtomKind, CaseMatching, Config, Matcher, ParallelMatcher, Pattern, match_list,
+    match_list_cancel, match_pattern_strings, match_strings, match_strings_cancel,
+};
+
+fn generate_repo_paths(count: usize) -> Vec<String> {
+    let roots = [
+        "src", "crates", "packages", "lib", "tests", "benches", "examples", "docs", "scripts",
+        "vendor",
+    ];
+    let modules = [
+        "core", "net", "http", "parser", "lexer", "ast", "ir", "codegen", "runtime", "sync",
+        "fs", "io", "fmt", "cli", "ui", "editor", "fuzzy", "search", "index", "cache",
+    ];
+    let stems = [
+        "main", "lib", "mod", "utils", "helpers", "config", "pattern", "score", "matcher",
+        "worker", "pool", "queue", "buffer", "reader", "writer", "client", "server", "router",
+        "handler", "test_runner",
+    ];
+    let exts = ["fr", "rs", "md", "toml", "json", "txt", "lock", "bak"];
+
+    let mut out = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        let r = roots[i % roots.len()];
+        let m1 = modules[(i / 7) % modules.len()];
+        let m2 = modules[(i / 31) % modules.len()];
+        let st = stems[(i / 13) % stems.len()];
+        let ex = exts[(i / 5) % exts.len()];
+        let variant = i % 4;
+        let path = if variant == 0 {
+            format!("{}/{}/{}_{}.{}", r, m1, st, i % 97, ex)
+        } else if variant == 1 {
+            format!("{}/{}/{}/{}.{}", r, m1, m2, st, ex)
+        } else if variant == 2 {
+            format!("{}/{}/{}Handler{}.{}", r, m1, st, i % 29, ex)
+        } else {
+            format!("{}/{}/{}_test_{}.{}", r, m1, st, i % 53, ex)
+        };
+        out.push(path);
+        i += 1;
+    }
+    out
+}
+
+fn verify_indices_match(haystack: &str, needle: &str, indices: &[u32], ignore_case: bool) {
+    let h_chars: Vec<char> = haystack.chars().collect();
+    let n_chars: Vec<char> = needle.chars().collect();
+    assert_eq!(indices.len(), n_chars.len());
+    let mut i = 0;
+    while i < indices.len() {
+        let idx = indices[i] as usize;
+        assert!(idx < h_chars.len());
+        assert!(
+            i == 0 || indices[i] > indices[i - 1],
+            "indices must be strictly ascending"
+        );
+        let hc = h_chars[idx];
+        let nc = n_chars[i];
+        if ignore_case {
+            let hl = hc.to_lowercase().next().unwrap_or(hc);
+            let nl = nc.to_lowercase().next().unwrap_or(nc);
+            assert_eq!(hl, nl);
+        } else {
+            assert_eq!(hc, nc);
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn empty_needle_and_haystack() {
+    let mut m = Matcher::default();
+    let mut idx = vec![99u32];
+
+    assert_eq!(m.fuzzy_match("hello", ""), Some(0));
+    assert_eq!(m.fuzzy_indices("hello", "", &mut idx), Some(0));
+    assert!(idx.is_empty());
+
+    assert_eq!(m.fuzzy_match("", ""), Some(0));
+    assert_eq!(m.fuzzy_indices("", "", &mut idx), Some(0));
+    assert!(idx.is_empty());
+
+    idx.push(42);
+    assert_eq!(m.fuzzy_match("", "a"), None);
+    assert_eq!(m.fuzzy_indices("", "a", &mut idx), None);
+    assert!(idx.is_empty());
+}
+
+#[test]
+fn case_matching_modes() {
+    // Smart: lowercase needle ignores case; uppercase needle respects case.
+    let mut smart = Matcher::new(Config::default().with_case_matching(CaseMatching::Smart));
+    assert!(smart.fuzzy_match("HelloWorld", "hw").is_some());
+    assert!(smart.fuzzy_match("HelloWorld", "HW").is_some());
+    assert!(smart.fuzzy_match("helloworld", "HW").is_none());
+    assert!(smart.fuzzy_match("helloWorld", "hW").is_some());
+    assert!(smart.fuzzy_match("HelloWorld", "hW").is_none());
+    assert!(smart.fuzzy_match("Helloworld", "hW").is_none());
+
+    // Ignore: always case-insensitive.
+    let mut ignore = Matcher::new(Config::default().with_case_matching(CaseMatching::Ignore));
+    assert!(ignore.fuzzy_match("helloworld", "HW").is_some());
+    assert!(ignore.fuzzy_match("HELLOWORLD", "hw").is_some());
+
+    // Respect: always case-sensitive.
+    let mut respect = Matcher::new(Config::default().with_case_matching(CaseMatching::Respect));
+    assert!(respect.fuzzy_match("HelloWorld", "hw").is_none());
+    assert!(respect.fuzzy_match("HelloWorld", "HW").is_some());
+    assert!(respect.fuzzy_match("hello_world", "hw").is_some());
+}
+
+#[test]
+fn path_mode_prefers_filename_and_separators() {
+    let mut path_m = Matcher::new(Config::path());
+
+    // Filename match beats directory match.
+    let s_file = path_m.fuzzy_match("src/utils/main.fr", "main").unwrap();
+    let s_dir = path_m.fuzzy_match("src/main/utils.fr", "main").unwrap();
+    assert!(s_file > s_dir, "filename ({}) should outscore directory ({})", s_file, s_dir);
+
+    // Trailing filename beats leading root directory in path_mode.
+    let s_trailing = path_m.fuzzy_match("a/b/c/main.fr", "main").unwrap();
+    let s_leading = path_m.fuzzy_match("main/a/b/c.fr", "main").unwrap();
+    assert!(
+        s_trailing > s_leading,
+        "filename ({}) should beat root dir ({}) in path mode",
+        s_trailing,
+        s_leading
+    );
+
+    // Windows backslash separators are treated identically to '/'.
+    let s_win_file = path_m.fuzzy_match("src\\utils\\main.fr", "main").unwrap();
+    let s_win_dir = path_m.fuzzy_match("src\\main\\utils.fr", "main").unwrap();
+    assert!(s_win_file > s_win_dir);
+
+    // In default (non-path) mode with prefer_prefix = true, leading prefix wins.
+    let mut default_m = Matcher::new(Config::default());
+    let d_leading = default_m.fuzzy_match("main/a/b/c.fr", "main").unwrap();
+    let d_trailing = default_m.fuzzy_match("a/b/c/main.fr", "main").unwrap();
+    assert!(
+        d_leading > d_trailing,
+        "prefix ({}) should beat trailing ({}) in default mode",
+        d_leading,
+        d_trailing
+    );
+}
+
+#[test]
+fn boundary_camelcase_and_consecutive_bonuses() {
+    let mut m = Matcher::new(Config::default());
+
+    // Word boundary acronym beats mid-word.
+    let snake = m.fuzzy_match("foo_bar_baz", "fbb").unwrap();
+    let plain = m.fuzzy_match("foobarbaz", "fbb").unwrap();
+    assert!(snake > plain, "snake_case ({}) > plain ({})", snake, plain);
+
+    // CamelCase acronym beats lowercase mid-word.
+    let camel = m.fuzzy_match("FooBarBaz", "fbb").unwrap();
+    assert!(camel > plain, "CamelCase ({}) > plain ({})", camel, plain);
+
+    // Consecutive match beats gapped match.
+    let consec = m.fuzzy_match("abcdef", "abc").unwrap();
+    let gapped = m.fuzzy_match("a_b_c_def", "abc").unwrap();
+    assert!(consec > gapped, "consecutive ({}) > gapped ({})", consec, gapped);
+
+    // Prefix match beats mid-string boundary match beats mid-word match.
+    let prefix = m.fuzzy_match("foobar", "foo").unwrap();
+    let boundary = m.fuzzy_match("bar_foo", "foo").unwrap();
+    let mid = m.fuzzy_match("barfoo", "foo").unwrap();
+    assert!(prefix > boundary && boundary > mid);
+
+    // Indices pick the higher-scoring boundary occurrence over earlier mid-word match.
+    let mut indices = Vec::new();
+    let score = m.fuzzy_indices("xxfoo_foo", "foo", &mut indices).unwrap();
+    assert_eq!(score, m.fuzzy_match("xxfoo_foo", "foo").unwrap());
+    assert_eq!(indices, vec![6, 7, 8]);
+}
+
+#[test]
+fn single_char_needle_optimal_position() {
+    let mut m = Matcher::new(Config::path());
+    let mut indices = Vec::new();
+    let score = m.fuzzy_indices("alpha/beta/gamma.fr", "g", &mut indices).unwrap();
+    assert_eq!(score, m.fuzzy_match("alpha/beta/gamma.fr", "g").unwrap());
+    assert_eq!(indices, vec![11]);
+
+    // Multiple occurrences: filename start beats earlier mid-word occurrence.
+    let s2 = m.fuzzy_indices("xax/yby/alpha.fr", "a", &mut indices).unwrap();
+    assert_eq!(s2, m.fuzzy_match("xax/yby/alpha.fr", "a").unwrap());
+    assert_eq!(indices, vec![8]);
+}
+
+#[test]
+fn unicode_cjk_and_accented_matching() {
+    let mut m = Matcher::new(Config::path());
+    let mut indices = Vec::new();
+
+    // Chinese path matching and character-index verification.
+    let hay = "文档/设计规范.md";
+    let score = m.fuzzy_indices(hay, "设计", &mut indices).unwrap();
+    assert_eq!(score, m.fuzzy_match(hay, "设计").unwrap());
+    assert_eq!(indices, vec![3, 4]);
+    verify_indices_match(hay, "设计", indices.as_slice(), true);
+
+    let score2 = m.fuzzy_indices(hay, "文规", &mut indices).unwrap();
+    assert_eq!(score2, m.fuzzy_match(hay, "文规").unwrap());
+    assert_eq!(indices, vec![0, 5]);
+    verify_indices_match(hay, "文规", indices.as_slice(), true);
+
+    // Unicode filename preference in path mode.
+    let fn_score = m.fuzzy_match("项目/代码/设计.md", "设计").unwrap();
+    let dir_score = m.fuzzy_match("项目/设计/代码.md", "设计").unwrap();
+    assert!(fn_score > dir_score);
+
+    // Accented Latin case-folding in Smart / Ignore / Respect modes.
+    let mut smart = Matcher::new(Config::default().with_case_matching(CaseMatching::Smart));
+    let s_acc = smart.fuzzy_indices("Café_Résumé.txt", "résumé", &mut indices).unwrap();
+    assert_eq!(s_acc, smart.fuzzy_match("Café_Résumé.txt", "résumé").unwrap());
+    verify_indices_match("Café_Résumé.txt", "résumé", indices.as_slice(), true);
+    assert_eq!(indices, vec![5, 6, 7, 8, 9, 10]);
+
+    // Uppercase accented char triggers case-sensitive Smart matching.
+    assert!(smart.fuzzy_match("café_résumé.txt", "Résumé").is_none());
+    assert!(smart.fuzzy_match("Café_Résumé.txt", "Résumé").is_some());
+
+    // Ignore mode folds accented uppercase needle too.
+    let mut ignore = Matcher::new(Config::default().with_case_matching(CaseMatching::Ignore));
+    assert!(ignore.fuzzy_match("café_résumé.txt", "RÉSUMÉ").is_some());
+
+    // Mixed ASCII needle against Unicode haystack.
+    let s_mix = smart.fuzzy_indices("文档/readme_中文.md", "rmd", &mut indices).unwrap();
+    assert_eq!(s_mix, smart.fuzzy_match("文档/readme_中文.md", "rmd").unwrap());
+    verify_indices_match("文档/readme_中文.md", "rmd", indices.as_slice(), true);
+}
+
+#[test]
+fn multi_atom_pattern_syntax() {
+    let mut m = Matcher::new(Config::path());
+    let mut indices = Vec::new();
+
+    // Multi-atom AND + negation.
+    let pat = Pattern::parse("src main !test", CaseMatching::Smart);
+    assert_eq!(pat.len(), 3);
+    assert!(m.match_pattern("src/utils/main.fr", &pat).is_some());
+    assert!(m.match_pattern("src/tests/main_test.fr", &pat).is_none());
+    assert!(m.match_pattern("lib/utils/main.fr", &pat).is_none());
+
+    let score = m
+        .match_pattern_indices("src/utils/main.fr", &pat, &mut indices)
+        .unwrap();
+    assert_eq!(score, m.match_pattern("src/utils/main.fr", &pat).unwrap());
+    assert_eq!(indices, vec![0, 1, 2, 10, 11, 12, 13]);
+
+    // Negated-only pattern.
+    let neg_only = Pattern::parse("!test", CaseMatching::Smart);
+    assert_eq!(m.match_pattern("src/main.fr", &neg_only), Some(0));
+    assert_eq!(m.match_pattern("src/test_main.fr", &neg_only), None);
+
+    // Prefix `^`, suffix `$`, substring `'`, exact `^...$`.
+    let p_prefix = Pattern::parse("^src/", CaseMatching::Smart);
+    assert_eq!(p_prefix.atoms()[0].kind(), AtomKind::Prefix);
+    assert!(m.match_pattern("src/main.fr", &p_prefix).is_some());
+    assert!(m.match_pattern("crates/src/main.fr", &p_prefix).is_none());
+
+    let p_suffix = Pattern::parse(".fr$", CaseMatching::Smart);
+    assert_eq!(p_suffix.atoms()[0].kind(), AtomKind::Suffix);
+    assert!(m.match_pattern("src/main.fr", &p_suffix).is_some());
+    assert!(m.match_pattern("src/main.fr.bak", &p_suffix).is_none());
+
+    let p_sub = Pattern::parse("'main", CaseMatching::Smart);
+    assert_eq!(p_sub.atoms()[0].kind(), AtomKind::Substring);
+    assert!(m.match_pattern("src/main.fr", &p_sub).is_some());
+    assert!(m.match_pattern("src/m_a_i_n.fr", &p_sub).is_none());
+
+    let p_exact = Pattern::parse("^main.fr$", CaseMatching::Smart);
+    assert_eq!(p_exact.atoms()[0].kind(), AtomKind::Exact);
+    assert!(m.match_pattern("main.fr", &p_exact).is_some());
+    assert!(m.match_pattern("src/main.fr", &p_exact).is_none());
+    assert!(m.match_pattern("main.fr.bak", &p_exact).is_none());
+
+    // Negated suffix & prefix.
+    let p_neg_ext = Pattern::parse("^src/ !.bak$", CaseMatching::Smart);
+    assert!(m.match_pattern("src/main.fr", &p_neg_ext).is_some());
+    assert!(m.match_pattern("src/main.bak", &p_neg_ext).is_none());
+
+    // Overlapping positive atoms deduplicate indices cleanly.
+    let p_overlap = Pattern::parse("foo oo", CaseMatching::Smart);
+    assert!(
+        m.match_pattern_indices("foobar", &p_overlap, &mut indices)
+            .is_some()
+    );
+    assert_eq!(indices, vec![0, 1, 2]);
+
+    // Escaped spaces and literal modifiers.
+    let p_esc = Pattern::parse("foo\\ bar \\!bang", CaseMatching::Smart);
+    assert_eq!(p_esc.len(), 2);
+    assert_eq!(p_esc.atoms()[0].needle(), "foo bar");
+    assert!(!p_esc.atoms()[1].is_negative());
+    assert_eq!(p_esc.atoms()[1].needle(), "!bang");
+    assert!(m.match_pattern("foo bar !bang", &p_esc).is_some());
+
+    // Bare modifier tokens are safely ignored while typing; `^$` matches empty only.
+    let p_bare = Pattern::parse("! ^ $ '", CaseMatching::Smart);
+    assert!(p_bare.is_empty());
+    let p_empty_exact = Pattern::parse("^$", CaseMatching::Smart);
+    assert!(m.match_pattern("", &p_empty_exact).is_some());
+    assert!(m.match_pattern("a", &p_empty_exact).is_none());
+
+    // Unicode atoms with prefix, suffix, substring, and negation.
+    let p_uni = Pattern::parse("^文档/ '设计 .md$ !草稿", CaseMatching::Smart);
+    assert!(m.match_pattern("文档/设计规范.md", &p_uni).is_some());
+    assert!(m.match_pattern("文档/设计草稿.md", &p_uni).is_none());
+    assert!(m.match_pattern("项目/设计规范.md", &p_uni).is_none());
+    assert!(m.match_pattern("文档/设_计.md", &p_uni).is_none());
+    assert!(
+        m.match_pattern_indices("文档/设计规范.md", &p_uni, &mut indices)
+            .is_some()
+    );
+    assert_eq!(indices, vec![0, 1, 2, 3, 4, 7, 8, 9]);
+}
+
+#[test]
+fn fuzzy_match_and_indices_equivalence_and_reuse() {
+    let mut m = Matcher::new(Config::path());
+    let mut indices = Vec::new();
+    let cases = [
+        ("src/utils/main.fr", "sumf"),
+        ("src/main/utils/main.fr", "main"),
+        ("crates/fuzzy/src/score.fr", "fzsc"),
+        ("a/b/c/d/e/f/g/h/i/j/k.fr", "acegk"),
+        ("FooBarBazQux", "fbbq"),
+        ("alpha_beta_gamma_delta", "abgd"),
+        ("日本語/テスト/ファイル.txt", "日フ"),
+        ("Über_Äpfel_Öl.txt", "üäö"),
+    ];
+
+    for (hay, needle) in cases {
+        let s1 = m.fuzzy_match(hay, needle).unwrap();
+        let s2 = m.fuzzy_indices(hay, needle, &mut indices).unwrap();
+        assert_eq!(s1, s2, "score mismatch for ({}, {})", hay, needle);
+        verify_indices_match(hay, needle, indices.as_slice(), true);
+    }
+}
+
+#[test]
+fn tie_breaking_order() {
+    // Same score: shorter length wins, then original index ascending.
+    let items = ["foo_long_name", "foo_mid", "foo_a", "foo_b"];
+    let hits = match_list(&items, "foo", Config::default(), 10);
+    assert_eq!(hits.len(), 4);
+    assert_eq!(items[hits[0].index], "foo_a");
+    assert_eq!(items[hits[1].index], "foo_b");
+    assert_eq!(items[hits[2].index], "foo_mid");
+    assert_eq!(items[hits[3].index], "foo_long_name");
+
+    // limit = 0 returns empty.
+    assert!(match_list(&items, "foo", Config::default(), 0).is_empty());
+}
+
+#[test]
+fn parallel_matches_single_thread_exact_equivalence_20k() {
+    let paths = generate_repo_paths(20_000);
+    let refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
+    let cfg = Config::path();
+
+    let pm_single = ParallelMatcher::new(paths.clone(), cfg).with_threads(1);
+    let pm_auto = ParallelMatcher::new(paths.clone(), cfg);
+
+    let queries = [
+        "src main",
+        "fuzzy score !test",
+        "^crates/ .fr$",
+        "'handler !bak",
+        "csm",
+        "",
+    ];
+
+    for q in queries {
+        // Bounded top-50 equivalence.
+        let single_50 = pm_single.search(q, 50);
+        let par_50 = pm_auto.search(q, 50);
+        let list_50 = match_list(refs.as_slice(), q, cfg, 50);
+        let str_50 = match_strings(paths.as_slice(), q, cfg, 50);
+        assert_eq!(single_50, par_50, "top-50 mismatch for query '{}'", q);
+        assert_eq!(single_50, list_50, "match_list mismatch for query '{}'", q);
+        assert_eq!(single_50, str_50, "match_strings mismatch for query '{}'", q);
+
+        // Full (unlimited) equivalence for selective queries.
+        if !q.is_empty() {
+            let single_all = pm_single.search(q, usize::MAX);
+            let par_all = pm_auto.search(q, usize::MAX);
+            assert_eq!(single_all, par_all, "full mismatch for query '{}'", q);
+        }
+    }
+
+    // Pre-parsed Pattern API equivalence.
+    let pat = Pattern::parse("parser handler !test .fr$", cfg.case_matching);
+    let expected = pm_single.search_pattern(&pat, 100);
+    let got = match_pattern_strings(paths.as_slice(), &pat, cfg, 100);
+    assert_eq!(expected, got);
+}
+
+#[test]
+fn cancellation_with_atomic_bool() {
+    let paths = generate_repo_paths(20_000);
+    let refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
+    let cfg = Config::path();
+
+    // Already-cancelled flag returns empty immediately on both small & large inputs.
+    let cancelled = AtomicBool::new(true);
+    assert!(match_list_cancel(&refs[0..100], "main", cfg, 50, &cancelled).is_empty());
+    assert!(match_list_cancel(refs.as_slice(), "main", cfg, 50, &cancelled).is_empty());
+    assert!(match_strings_cancel(paths.as_slice(), "main", cfg, 50, &cancelled).is_empty());
+
+    // Uncancelled flag returns exact results.
+    let active = AtomicBool::new(false);
+    let pm = ParallelMatcher::from_arc(Arc::new(paths), cfg);
+    let r1 = pm.search("src main !test", 50);
+    let r2 = pm.search_cancel("src main !test", 50, &active);
+    assert!(!r1.is_empty());
+    assert_eq!(r1, r2);
+
+    // Cancelled via ParallelMatcher returns empty.
+    active.store(true, Ordering::Relaxed);
+    assert!(pm.search_cancel("src main !test", 50, &active).is_empty());
+}

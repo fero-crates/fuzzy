@@ -1,0 +1,486 @@
+//! Multi-threaded parallel fuzzy matching with cooperative cancellation and
+//! exact Top-K ranking.
+
+use std::{
+    cmp::Ordering,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
+    thread,
+};
+
+use crate::{Matcher, Pattern, score::Config};
+
+/// Minimum number of candidate items before work is fanned out across worker
+/// threads. Below this threshold matching runs directly on the calling thread
+/// with zero thread-spawn overhead.
+pub const PARALLEL_THRESHOLD: usize = 4096;
+
+const CANCEL_CHECK_MASK: usize = 255;
+
+/// A matched candidate index together with its fuzzy match score.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MatchItem {
+    /// Original index of the matched candidate in the input slice.
+    pub index: usize,
+    /// Relevance score assigned by [`Matcher`] (higher is better).
+    pub score: u32,
+}
+
+#[derive(Copy, Clone)]
+struct RankedItem {
+    index: usize,
+    score: u32,
+    len: u32,
+}
+
+#[inline]
+fn cmp_ranked(a: &RankedItem, b: &RankedItem) -> Ordering {
+    // Primary: score descending.
+    let c = b.score.cmp(&a.score);
+    if c != Ordering::Equal {
+        return c;
+    }
+    // Secondary: candidate byte length ascending (shorter wins).
+    let c = a.len.cmp(&b.len);
+    if c != Ordering::Equal {
+        return c;
+    }
+    // Tertiary: original index ascending (stable deterministic order).
+    a.index.cmp(&b.index)
+}
+
+fn default_thread_count() -> usize {
+    match thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    }
+}
+
+fn scan_chunk<S: AsRef<str>>(
+    items: &[S],
+    offset: usize,
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<RankedItem> {
+    let mut matcher = Matcher::new(config);
+    let mut local: Vec<RankedItem> = Vec::new();
+    let bounded = limit < usize::MAX;
+    let prune_threshold = if bounded {
+        let quad = limit.saturating_mul(4);
+        if quad < 1024 { 1024 } else { quad }
+    } else {
+        usize::MAX
+    };
+    let mut cutoff: Option<RankedItem> = None;
+
+    let mut i = 0;
+    let n = items.len();
+    while i < n {
+        if let Some(flag) = cancel {
+            if (i & CANCEL_CHECK_MASK) == 0 && flag.load(AtomicOrdering::Relaxed) {
+                return Vec::new();
+            }
+        }
+
+        let s = items[i].as_ref();
+        if let Some(score) = matcher.match_pattern(s, pattern) {
+            let len_u32 = if s.len() > (u32::MAX as usize) {
+                u32::MAX
+            } else {
+                s.len() as u32
+            };
+            let cand = RankedItem {
+                index: offset + i,
+                score,
+                len: len_u32,
+            };
+
+            let keep = match cutoff {
+                Some(worst) => cmp_ranked(&cand, &worst) == Ordering::Less,
+                None => true,
+            };
+
+            if keep {
+                local.push(cand);
+                if bounded && local.len() >= prune_threshold {
+                    local.sort_unstable_by(cmp_ranked);
+                    local.truncate(limit);
+                    cutoff = Some(local[limit - 1]);
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    if bounded && local.len() > limit {
+        local.sort_unstable_by(cmp_ranked);
+        local.truncate(limit);
+    }
+
+    local
+}
+
+fn match_slice_impl<S: AsRef<str> + Sync>(
+    items: &[S],
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+    threads: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<MatchItem> {
+    if items.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    if let Some(flag) = cancel {
+        if flag.load(AtomicOrdering::Relaxed) {
+            return Vec::new();
+        }
+    }
+
+    let num_threads = if threads == 0 {
+        default_thread_count()
+    } else {
+        threads
+    };
+
+    let mut merged: Vec<RankedItem> = if items.len() < PARALLEL_THRESHOLD || num_threads <= 1 {
+        scan_chunk(items, 0, pattern, config, limit, cancel)
+    } else {
+        let effective_threads = if num_threads > items.len() {
+            items.len()
+        } else {
+            num_threads
+        };
+        let chunk_size = (items.len() + effective_threads - 1) / effective_threads;
+
+        let all_parts: Vec<Vec<RankedItem>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(effective_threads - 1);
+
+            // First chunk executes on the calling thread while workers run the
+            // rest.
+            let first_end = if chunk_size < items.len() {
+                chunk_size
+            } else {
+                items.len()
+            };
+
+            let mut start = first_end;
+            while start < items.len() {
+                let end = if start + chunk_size < items.len() {
+                    start + chunk_size
+                } else {
+                    items.len()
+                };
+                let slice = &items[start..end];
+                let chunk_offset = start;
+                handles.push(scope.spawn(move || {
+                    scan_chunk(slice, chunk_offset, pattern, config, limit, cancel)
+                }));
+                start = end;
+            }
+
+            let first_part = scan_chunk(&items[0..first_end], 0, pattern, config, limit, cancel);
+
+            let mut parts = Vec::with_capacity(handles.len() + 1);
+            parts.push(first_part);
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    parts.push(part);
+                }
+            }
+            parts
+        });
+
+        if let Some(flag) = cancel {
+            if flag.load(AtomicOrdering::Relaxed) {
+                return Vec::new();
+            }
+        }
+
+        let mut total = 0;
+        for p in all_parts.iter() {
+            total += p.len();
+        }
+        let mut combined = Vec::with_capacity(total);
+        for mut p in all_parts {
+            combined.append(&mut p);
+        }
+        combined
+    };
+
+    if let Some(flag) = cancel {
+        if flag.load(AtomicOrdering::Relaxed) {
+            return Vec::new();
+        }
+    }
+
+    merged.sort_unstable_by(cmp_ranked);
+    if merged.len() > limit {
+        merged.truncate(limit);
+    }
+
+    let mut out = Vec::with_capacity(merged.len());
+    for item in merged {
+        out.push(MatchItem {
+            index: item.index,
+            score: item.score,
+        });
+    }
+    out
+}
+
+/// Matches `query` (parsed as a [`Pattern`]) against `items`, automatically
+/// parallelizing across CPU cores when `items.len() >= PARALLEL_THRESHOLD`.
+///
+/// Results are sorted descending by score, breaking ties by shorter candidate
+/// length first and then original index ascending. At most `limit` results are
+/// returned (pass `usize::MAX` for all matches).
+///
+/// # Examples
+///
+/// ```
+/// use fuzzy::{Config, match_list};
+///
+/// let files = ["src/main.fr", "src/lib.fr", "tests/main_test.fr"];
+/// let hits = match_list(&files, "main !test", Config::path(), 10);
+/// assert_eq!(hits.len(), 1);
+/// assert_eq!(hits[0].index, 0);
+/// ```
+pub fn match_list(items: &[&str], query: &str, config: Config, limit: usize) -> Vec<MatchItem> {
+    let pattern = Pattern::parse(query, config.case_matching);
+    match_slice_impl(items, &pattern, config, limit, 0, None)
+}
+
+/// Like [`match_list`], but checks `cancel` periodically across worker threads
+/// and returns an empty `Vec` promptly if `cancel` is set to `true`.
+pub fn match_list_cancel(
+    items: &[&str],
+    query: &str,
+    config: Config,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<MatchItem> {
+    let pattern = Pattern::parse(query, config.case_matching);
+    match_slice_impl(items, &pattern, config, limit, 0, Some(cancel))
+}
+
+/// Matches a pre-parsed [`Pattern`] against `&[&str]`.
+pub fn match_pattern_list(
+    items: &[&str],
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+) -> Vec<MatchItem> {
+    match_slice_impl(items, pattern, config, limit, 0, None)
+}
+
+/// Like [`match_pattern_list`], with cooperative cancellation via `cancel`.
+pub fn match_pattern_list_cancel(
+    items: &[&str],
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<MatchItem> {
+    match_slice_impl(items, pattern, config, limit, 0, Some(cancel))
+}
+
+/// Matches `query` (parsed as a [`Pattern`]) against a slice of owned
+/// `String`s, automatically parallelizing large inputs across CPU cores.
+pub fn match_strings(
+    items: &[String],
+    query: &str,
+    config: Config,
+    limit: usize,
+) -> Vec<MatchItem> {
+    let pattern = Pattern::parse(query, config.case_matching);
+    match_slice_impl(items, &pattern, config, limit, 0, None)
+}
+
+/// Like [`match_strings`], with cooperative cancellation via `cancel`.
+pub fn match_strings_cancel(
+    items: &[String],
+    query: &str,
+    config: Config,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<MatchItem> {
+    let pattern = Pattern::parse(query, config.case_matching);
+    match_slice_impl(items, &pattern, config, limit, 0, Some(cancel))
+}
+
+/// Matches a pre-parsed [`Pattern`] against `&[String]`.
+pub fn match_pattern_strings(
+    items: &[String],
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+) -> Vec<MatchItem> {
+    match_slice_impl(items, pattern, config, limit, 0, None)
+}
+
+/// Like [`match_pattern_strings`], with cooperative cancellation via `cancel`.
+pub fn match_pattern_strings_cancel(
+    items: &[String],
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<MatchItem> {
+    match_slice_impl(items, pattern, config, limit, 0, Some(cancel))
+}
+
+/// Reusable, `Clone`-able candidate snapshot for repeated parallel searches
+/// without copying candidate strings across queries or threads.
+///
+/// Candidate strings are stored inside an `Arc<Vec<String>>`, so cloning a
+/// `ParallelMatcher` is O(1) and repeated keystrokes in an interactive picker
+/// search directly over the shared backing slice.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::atomic::AtomicBool;
+///
+/// use fuzzy::{Config, ParallelMatcher};
+///
+/// let items = vec![
+///     String::from("src/main.fr"),
+///     String::from("src/score.fr"),
+///     String::from("README.md"),
+/// ];
+/// let pm = ParallelMatcher::new(items, Config::path());
+/// let cancel = AtomicBool::new(false);
+/// let hits = pm.search_cancel("score", 5, &cancel);
+/// assert_eq!(hits.len(), 1);
+/// assert_eq!(pm.items()[hits[0].index].as_str(), "src/score.fr");
+/// ```
+#[derive(Clone, Debug)]
+pub struct ParallelMatcher {
+    items: Arc<Vec<String>>,
+    config: Config,
+    threads: usize,
+}
+
+impl ParallelMatcher {
+    /// Creates a new [`ParallelMatcher`] owning `items` behind an `Arc`.
+    pub fn new(items: Vec<String>, config: Config) -> ParallelMatcher {
+        ParallelMatcher {
+            items: Arc::new(items),
+            config,
+            threads: 0,
+        }
+    }
+
+    /// Creates a [`ParallelMatcher`] from an existing shared
+    /// `Arc<Vec<String>>`.
+    pub fn from_arc(items: Arc<Vec<String>>, config: Config) -> ParallelMatcher {
+        ParallelMatcher {
+            items,
+            config,
+            threads: 0,
+        }
+    }
+
+    /// Overrides the worker thread count (`0` restores automatic detection via
+    /// `std::thread::available_parallelism`, `1` forces single-threaded
+    /// execution).
+    pub fn with_threads(mut self, threads: usize) -> ParallelMatcher {
+        self.threads = threads;
+        self
+    }
+
+    /// Returns the number of candidate items in this snapshot.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` if this snapshot contains no candidate items.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Returns a slice of all candidate strings in this snapshot.
+    #[inline]
+    pub fn items(&self) -> &[String] {
+        self.items.as_slice()
+    }
+
+    /// Returns a reference to the candidate at `index`, if in bounds.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&str> {
+        match self.items.get(index) {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        }
+    }
+
+    /// Returns the matcher [`Config`].
+    #[inline]
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    /// Searches the snapshot for `query`, returning up to `limit` ranked hits.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<MatchItem> {
+        let pattern = Pattern::parse(query, self.config.case_matching);
+        match_slice_impl(
+            self.items.as_slice(),
+            &pattern,
+            self.config,
+            limit,
+            self.threads,
+            None,
+        )
+    }
+
+    /// Searches the snapshot for `query` with cooperative cancellation.
+    pub fn search_cancel(&self, query: &str, limit: usize, cancel: &AtomicBool) -> Vec<MatchItem> {
+        let pattern = Pattern::parse(query, self.config.case_matching);
+        match_slice_impl(
+            self.items.as_slice(),
+            &pattern,
+            self.config,
+            limit,
+            self.threads,
+            Some(cancel),
+        )
+    }
+
+    /// Searches the snapshot using a pre-parsed [`Pattern`].
+    pub fn search_pattern(&self, pattern: &Pattern, limit: usize) -> Vec<MatchItem> {
+        match_slice_impl(
+            self.items.as_slice(),
+            pattern,
+            self.config,
+            limit,
+            self.threads,
+            None,
+        )
+    }
+
+    /// Searches the snapshot using a pre-parsed [`Pattern`] with cooperative
+    /// cancellation.
+    pub fn search_pattern_cancel(
+        &self,
+        pattern: &Pattern,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<MatchItem> {
+        match_slice_impl(
+            self.items.as_slice(),
+            pattern,
+            self.config,
+            limit,
+            self.threads,
+            Some(cancel),
+        )
+    }
+}

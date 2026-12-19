@@ -1,0 +1,392 @@
+//! Query parsing and precompiled match atoms.
+//!
+//! [`Pattern::parse`] splits a query on unescaped whitespace into one or more
+//! [`Atom`]s, all of which must match a candidate (logical AND). Each atom
+//! supports extended fzf/nucleo-style modifiers:
+//!
+//! - `foo` — fuzzy subsequence match ([`AtomKind::Fuzzy`])
+//! - `'foo` — exact contiguous substring match ([`AtomKind::Substring`])
+//! - `^foo` — prefix match ([`AtomKind::Prefix`])
+//! - `foo$` — suffix match ([`AtomKind::Suffix`])
+//! - `^foo$` — full-string exact match ([`AtomKind::Exact`])
+//! - `!atom` — negation (excludes candidates matching `atom`, composable with
+//!   any of the above modifiers, e.g. `!test`, `!.bak$`, `!^vendor/`)
+//! - `\ `, `\!`, `\^`, `\'`, `\$`, `\\` — backslash escapes for literal
+//!   whitespace or leading/trailing modifier characters.
+
+/// Controls how character case is handled during matching.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CaseMatching {
+    /// Case-insensitive when the needle contains no uppercase characters, and
+    /// case-sensitive as soon as any uppercase character is present.
+    Smart,
+    /// Always match case-insensitively.
+    Ignore,
+    /// Always match case-sensitively.
+    Respect,
+}
+
+impl Default for CaseMatching {
+    fn default() -> CaseMatching {
+        CaseMatching::Smart
+    }
+}
+
+impl CaseMatching {
+    /// Resolves whether a given needle should be matched case-insensitively.
+    #[inline]
+    pub fn should_ignore_case(self, needle: &str) -> bool {
+        match self {
+            CaseMatching::Ignore => true,
+            CaseMatching::Respect => false,
+            CaseMatching::Smart => !has_uppercase(needle),
+        }
+    }
+}
+
+/// Returns `true` if `s` contains any uppercase character.
+#[inline]
+pub(crate) fn has_uppercase(s: &str) -> bool {
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b >= b'A' && b <= b'Z' {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        for c in s.chars() {
+            if c.is_uppercase() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Simple 1-to-1 Unicode lowercase fold for character-indexed matching.
+#[inline]
+pub(crate) fn fold_char_lower(c: char) -> char {
+    if (c as u32) < 128 {
+        (c as u8).to_ascii_lowercase() as char
+    } else {
+        match c.to_lowercase().next() {
+            Some(lc) => lc,
+            None => c,
+        }
+    }
+}
+
+/// Matching mode for a single [`Atom`] inside a [`Pattern`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AtomKind {
+    /// Fuzzy subsequence match scored by Smith-Waterman alignment.
+    Fuzzy,
+    /// Contiguous substring match (`'needle`).
+    Substring,
+    /// Must match at the beginning of the candidate (`^needle`).
+    Prefix,
+    /// Must match at the end of the candidate (`needle$`).
+    Suffix,
+    /// Must match the entire candidate (`^needle$`).
+    Exact,
+}
+
+/// A single precompiled search atom inside a [`Pattern`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Atom {
+    kind: AtomKind,
+    negative: bool,
+    ignore_case: bool,
+    needle: String,
+    is_ascii: bool,
+    pub(crate) needle_ascii_lower: Vec<u8>,
+    pub(crate) needle_chars: Vec<char>,
+    pub(crate) needle_chars_lower: Vec<char>,
+}
+
+impl Atom {
+    /// Constructs a precompiled [`Atom`] directly from its components.
+    pub fn new(needle: &str, kind: AtomKind, negative: bool, case_matching: CaseMatching) -> Atom {
+        let ignore_case = case_matching.should_ignore_case(needle);
+        let is_ascii = needle.is_ascii();
+        let mut needle_ascii_lower = Vec::new();
+        let mut needle_chars = Vec::new();
+        let mut needle_chars_lower = Vec::new();
+
+        if is_ascii {
+            let bytes = needle.as_bytes();
+            needle_ascii_lower.reserve(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                needle_ascii_lower.push(bytes[i].to_ascii_lowercase());
+                i += 1;
+            }
+        } else {
+            for c in needle.chars() {
+                needle_chars.push(c);
+                needle_chars_lower.push(fold_char_lower(c));
+            }
+        }
+
+        Atom {
+            kind,
+            negative,
+            ignore_case,
+            needle: String::from(needle),
+            is_ascii,
+            needle_ascii_lower,
+            needle_chars,
+            needle_chars_lower,
+        }
+    }
+
+    /// Returns the matching mode of this atom.
+    #[inline]
+    pub fn kind(&self) -> AtomKind {
+        self.kind
+    }
+
+    /// Returns `true` if this is a negated exclusion atom (`!atom`).
+    #[inline]
+    pub fn is_negative(&self) -> bool {
+        self.negative
+    }
+
+    /// Returns `true` if this atom matches case-insensitively.
+    #[inline]
+    pub fn ignore_case(&self) -> bool {
+        self.ignore_case
+    }
+
+    /// Returns the parsed needle text (without modifier markers).
+    #[inline]
+    pub fn needle(&self) -> &str {
+        self.needle.as_str()
+    }
+
+    /// Returns `true` if the needle contains only ASCII bytes.
+    #[inline]
+    pub fn is_ascii(&self) -> bool {
+        self.is_ascii
+    }
+}
+
+/// A pre-parsed multi-atom search query.
+///
+/// Space-separated atoms are combined with logical AND: a candidate matches
+/// the pattern if and only if every positive atom matches and no negative
+/// (`!`) atom matches.
+///
+/// # Examples
+///
+/// ```
+/// use fuzzy::{AtomKind, CaseMatching, Pattern};
+///
+/// let pat = Pattern::parse("src ^main !test .fr$", CaseMatching::Smart);
+/// assert_eq!(pat.len(), 4);
+/// assert_eq!(pat.atoms()[0].kind(), AtomKind::Fuzzy);
+/// assert_eq!(pat.atoms()[1].kind(), AtomKind::Prefix);
+/// assert!(pat.atoms()[2].is_negative());
+/// assert_eq!(pat.atoms()[3].kind(), AtomKind::Suffix);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pattern {
+    atoms: Vec<Atom>,
+    pub(crate) eval_order: Vec<usize>,
+}
+
+fn atom_eval_priority(atom: &Atom) -> (u8, usize) {
+    let tier = if !atom.is_negative() {
+        match atom.kind() {
+            AtomKind::Exact => 0,
+            AtomKind::Prefix | AtomKind::Suffix => 1,
+            AtomKind::Substring => 3,
+            AtomKind::Fuzzy => 4,
+        }
+    } else {
+        match atom.kind() {
+            AtomKind::Exact | AtomKind::Prefix | AtomKind::Suffix => 2,
+            AtomKind::Substring => 5,
+            AtomKind::Fuzzy => 6,
+        }
+    };
+    // Within the same tier, evaluate longer needles first so non-matches fail
+    // the prefilter earlier.
+    let inv_len = usize::MAX - atom.needle().len();
+    (tier, inv_len)
+}
+
+fn compute_eval_order(atoms: &[Atom]) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(atoms.len());
+    let mut i = 0;
+    while i < atoms.len() {
+        order.push(i);
+        i += 1;
+    }
+    if order.len() > 1 {
+        order.sort_by_key(|idx| atom_eval_priority(&atoms[*idx]));
+    }
+    order
+}
+
+impl Pattern {
+    /// Parses an extended multi-atom query string.
+    ///
+    /// Whitespace separates atoms. Backslash escapes (`\ `, `\!`, `\'`, `\^`,
+    /// `\$`, `\\`) allow matching literal spaces or modifier characters.
+    pub fn parse(query: &str, case_matching: CaseMatching) -> Pattern {
+        let mut atoms = Vec::new();
+        let bytes = query.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+
+        while i < n {
+            // Skip ASCII whitespace between atoms.
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+
+            // Collect one token, tracking whether leading/trailing modifiers
+            // were escaped.
+            let mut negative = false;
+            let mut has_quote = false;
+            let mut has_caret = false;
+            let mut has_dollar = false;
+
+            // Leading `!` (only when unescaped).
+            if bytes[i] == b'!' {
+                negative = true;
+                i += 1;
+                if i >= n || bytes[i].is_ascii_whitespace() {
+                    // Bare `!` — ignore while user is still typing.
+                    continue;
+                }
+            }
+
+            // Leading `'` or `^` (only when unescaped).
+            if bytes[i] == b'\'' {
+                has_quote = true;
+                i += 1;
+            } else if bytes[i] == b'^' {
+                has_caret = true;
+                i += 1;
+            }
+
+            let mut text = String::new();
+            let mut last_char_escaped = false;
+
+            while i < n && !bytes[i].is_ascii_whitespace() {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    let next = bytes[i + 1];
+                    if next == b' '
+                        || next == b'\t'
+                        || next == b'!'
+                        || next == b'\''
+                        || next == b'^'
+                        || next == b'$'
+                        || next == b'\\'
+                    {
+                        text.push(next as char);
+                        last_char_escaped = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+                // Copy a full UTF-8 character slice directly.
+                let ch_start = i;
+                let ch_len = utf8_char_len(bytes[i]);
+                let ch_end = if ch_start + ch_len <= n {
+                    ch_start + ch_len
+                } else {
+                    n
+                };
+                if let Some(s) = query.get(ch_start..ch_end) {
+                    text.push_str(s);
+                }
+                last_char_escaped = false;
+                i = ch_end;
+            }
+
+            // Trailing `$` (only when unescaped and not inside `'substring`).
+            if !has_quote && !last_char_escaped && text.ends_with('$') {
+                has_dollar = true;
+                let new_len = text.len() - 1;
+                text.truncate(new_len);
+            }
+
+            let kind = if has_quote {
+                AtomKind::Substring
+            } else if has_caret && has_dollar {
+                AtomKind::Exact
+            } else if has_caret {
+                AtomKind::Prefix
+            } else if has_dollar {
+                AtomKind::Suffix
+            } else {
+                AtomKind::Fuzzy
+            };
+
+            // Ignore bare syntax markers (`'`, `^`, `$`, `!'`, etc.),
+            // but keep `^$` which explicitly matches the empty string.
+            if text.is_empty() && kind != AtomKind::Exact {
+                continue;
+            }
+
+            atoms.push(Atom::new(text.as_str(), kind, negative, case_matching));
+        }
+
+        let eval_order = compute_eval_order(atoms.as_slice());
+        Pattern { atoms, eval_order }
+    }
+
+    /// Creates a [`Pattern`] containing a single literal [`AtomKind::Fuzzy`]
+    /// atom without interpreting extended query syntax (`!`, `^`, `$`, `'`, or
+    /// whitespace splitting).
+    pub fn new(needle: &str, case_matching: CaseMatching) -> Pattern {
+        let mut atoms = Vec::new();
+        if !needle.is_empty() {
+            atoms.push(Atom::new(needle, AtomKind::Fuzzy, false, case_matching));
+        }
+        let eval_order = compute_eval_order(atoms.as_slice());
+        Pattern { atoms, eval_order }
+    }
+
+    /// Returns the parsed atoms in this pattern.
+    #[inline]
+    pub fn atoms(&self) -> &[Atom] {
+        self.atoms.as_slice()
+    }
+
+    /// Returns `true` if this pattern contains no atoms (matches everything).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.atoms.is_empty()
+    }
+
+    /// Returns the number of atoms in this pattern.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.atoms.len()
+    }
+}
+
+#[inline]
+fn utf8_char_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (first & 0xE0) == 0xC0 {
+        2
+    } else if (first & 0xF0) == 0xE0 {
+        3
+    } else {
+        4
+    }
+}

@@ -1,0 +1,112 @@
+use std::bench::{Bencher, black_box};
+
+use fuzzy::{Config, Matcher, ParallelMatcher, Pattern};
+
+fn generate_repo_paths(count: usize) -> (Vec<String>, u64) {
+    let roots = [
+        "src", "crates", "packages", "lib", "tests", "benches", "examples", "docs", "scripts",
+        "vendor", "compiler", "runtime",
+    ];
+    let modules = [
+        "core", "net", "http", "parser", "lexer", "ast", "ir", "codegen", "runtime", "sync",
+        "fs", "io", "fmt", "cli", "ui", "editor", "fuzzy", "search", "index", "cache", "db",
+        "auth", "crypto", "metrics",
+    ];
+    let stems = [
+        "main", "lib", "mod", "utils", "helpers", "config", "pattern", "score", "matcher",
+        "worker", "pool", "queue", "buffer", "reader", "writer", "client", "server", "router",
+        "handler", "test_runner", "serializer", "validator",
+    ];
+    let exts = ["fr", "rs", "md", "toml", "json", "txt", "lock", "bak"];
+
+    let mut out = Vec::with_capacity(count);
+    let mut total_bytes: u64 = 0;
+    let mut i = 0;
+    while i < count {
+        let r = roots[i % roots.len()];
+        let m1 = modules[(i / 7) % modules.len()];
+        let m2 = modules[(i / 31) % modules.len()];
+        let st = stems[(i / 13) % stems.len()];
+        let ex = exts[(i / 5) % exts.len()];
+        let variant = i % 4;
+        let path = if variant == 0 {
+            format!("{}/{}/{}_{}.{}", r, m1, st, i % 97, ex)
+        } else if variant == 1 {
+            format!("{}/{}/{}/{}.{}", r, m1, m2, st, ex)
+        } else if variant == 2 {
+            format!("{}/{}/{}Handler{}.{}", r, m1, st, i % 29, ex)
+        } else {
+            format!("{}/{}/{}_test_{}.{}", r, m1, st, i % 53, ex)
+        };
+        total_bytes += path.len() as u64;
+        out.push(path);
+        i += 1;
+    }
+    (out, total_bytes)
+}
+
+#[bench]
+fn matcher_100k_raw_loop(b: &mut Bencher) {
+    let (paths, total_bytes) = generate_repo_paths(100_000);
+    let cfg = Config::path();
+    let pat = Pattern::parse("fzscr", cfg.case_matching);
+    let mut matcher = Matcher::new(cfg);
+    b.set_bytes(total_bytes);
+    b.iter(|| {
+        let mut hits: usize = 0;
+        for p in paths.iter() {
+            if matcher.match_pattern(black_box(p.as_str()), &pat).is_some() {
+                hits += 1;
+            }
+        }
+        black_box(hits)
+    });
+}
+
+#[bench]
+fn single_thread_100k_fuzzy(b: &mut Bencher) {
+    let (paths, total_bytes) = generate_repo_paths(100_000);
+    let pm = ParallelMatcher::new(paths, Config::path()).with_threads(1);
+    let pat = Pattern::parse("fzscr", Config::path().case_matching);
+    b.set_bytes(total_bytes);
+    b.iter(|| {
+        let res = pm.search_pattern(black_box(&pat), 50);
+        black_box(res.len())
+    });
+}
+
+#[bench]
+fn parallel_100k_fuzzy(b: &mut Bencher) {
+    let (paths, total_bytes) = generate_repo_paths(100_000);
+    let pm = ParallelMatcher::new(paths, Config::path());
+    let pat = Pattern::parse("fzscr", Config::path().case_matching);
+    b.set_bytes(total_bytes);
+    b.iter(|| {
+        let res = pm.search_pattern(black_box(&pat), 50);
+        black_box(res.len())
+    });
+}
+
+#[bench]
+fn single_thread_100k_multi_atom(b: &mut Bencher) {
+    let (paths, total_bytes) = generate_repo_paths(100_000);
+    let pm = ParallelMatcher::new(paths, Config::path()).with_threads(1);
+    let pat = Pattern::parse("src main !test .fr$", Config::path().case_matching);
+    b.set_bytes(total_bytes);
+    b.iter(|| {
+        let res = pm.search_pattern(black_box(&pat), 50);
+        black_box(res.len())
+    });
+}
+
+#[bench]
+fn parallel_100k_multi_atom(b: &mut Bencher) {
+    let (paths, total_bytes) = generate_repo_paths(100_000);
+    let pm = ParallelMatcher::new(paths, Config::path());
+    let pat = Pattern::parse("src main !test .fr$", Config::path().case_matching);
+    b.set_bytes(total_bytes);
+    b.iter(|| {
+        let res = pm.search_pattern(black_box(&pat), 50);
+        black_box(res.len())
+    });
+}

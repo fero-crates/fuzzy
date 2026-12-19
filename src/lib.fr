@@ -1,0 +1,246 @@
+//! High-performance, zero-dependency, multi-threaded fuzzy matcher and scorer
+//! for file pickers, command palettes, and symbol search.
+//!
+//! `fuzzy` combines a fast byte-level ASCII subsequence prefilter, an
+//! affine-gap Smith-Waterman dynamic programming scorer with boundary,
+//! camelCase, and path-segment bonuses, full Unicode fallback, multi-atom
+//! extended queries, and lock-free multi-threaded parallel search with
+//! cooperative cancellation.
+//!
+//! # Quick Start
+//!
+//! ```
+//! use fuzzy::{Config, Matcher, Pattern};
+//!
+//! let mut matcher = Matcher::new(Config::path());
+//! let mut indices = Vec::new();
+//! let score = matcher.fuzzy_indices("src/utils/main.fr", "main", &mut indices);
+//! assert!(score.is_some());
+//! assert_eq!(indices, vec![10, 11, 12, 13]);
+//!
+//! // Multi-atom queries support space-separated AND, !negation, ^prefix,
+//! // suffix$, and 'substring atoms.
+//! let pattern = Pattern::parse("src main !test", Config::path().case_matching);
+//! assert!(matcher.match_pattern("src/utils/main.fr", &pattern).is_some());
+//! assert!(matcher.match_pattern("src/tests/main_test.fr", &pattern).is_none());
+//! ```
+//!
+//! # Multi-Threaded Matching
+//!
+//! For large candidate lists (4,096+ items), [`match_list`], [`match_strings`],
+//! and [`ParallelMatcher`] automatically fan out across CPU cores using scoped
+//! worker threads with per-thread scratch buffers and zero lock contention:
+//!
+//! ```
+//! use fuzzy::{Config, match_list};
+//!
+//! let items = ["src/main.fr", "src/lib.fr", "benches/fuzzy_bench.fr"];
+//! let hits = match_list(&items, "main", Config::path(), 10);
+//! assert_eq!(hits.len(), 1);
+//! assert_eq!(hits[0].index, 0);
+//! ```
+
+mod parallel;
+mod pattern;
+mod score;
+
+pub use parallel::{
+    MatchItem, PARALLEL_THRESHOLD, ParallelMatcher, match_list, match_list_cancel,
+    match_pattern_list, match_pattern_list_cancel, match_pattern_strings,
+    match_pattern_strings_cancel, match_strings, match_strings_cancel,
+};
+pub use pattern::{Atom, AtomKind, CaseMatching, Pattern};
+pub use score::Config;
+use score::{Scratch, match_atom_positive, match_raw_fuzzy};
+
+/// Single-threaded fuzzy matcher holding reusable DP scratch buffers.
+///
+/// Reusing a single `Matcher` across thousands of candidates performs zero heap
+/// allocations per candidate once its internal buffers have grown to fit the
+/// largest haystack window seen so far.
+///
+/// # Examples
+///
+/// ```
+/// use fuzzy::{Config, Matcher};
+///
+/// let mut matcher = Matcher::new(Config::default());
+/// let a = matcher.fuzzy_match("foo_bar_baz", "fbb").unwrap();
+/// let b = matcher.fuzzy_match("foobarbaz", "fbb").unwrap();
+/// assert!(a > b);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Matcher {
+    config: Config,
+    scratch: Scratch,
+}
+
+impl Matcher {
+    /// Creates a new [`Matcher`] with the given [`Config`].
+    pub fn new(config: Config) -> Matcher {
+        Matcher {
+            config,
+            scratch: Scratch::new(),
+        }
+    }
+
+    /// Returns the active [`Config`].
+    #[inline]
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    /// Updates the matcher [`Config`] while retaining allocated scratch
+    /// buffers.
+    #[inline]
+    pub fn set_config(&mut self, config: Config) {
+        self.config = config;
+    }
+
+    /// Scores a single literal `needle` against `haystack` using fuzzy
+    /// subsequence alignment.
+    ///
+    /// Returns `Some(0)` when `needle` is empty, `Some(score)` (`score >= 1`)
+    /// when `needle` matches, or `None` if `needle` is not a subsequence of
+    /// `haystack`.
+    #[inline]
+    pub fn fuzzy_match(&mut self, haystack: &str, needle: &str) -> Option<u32> {
+        match_raw_fuzzy(haystack, needle, self.config, &mut self.scratch, None)
+    }
+
+    /// Scores a single literal `needle` against `haystack` and records the
+    /// 0-based character indices of the optimal alignment into `indices`.
+    ///
+    /// Clears `indices` before matching. On a match, `indices` is populated in
+    /// strictly ascending order (one entry per character in `needle`). On
+    /// `None`, `indices` is left empty.
+    #[inline]
+    pub fn fuzzy_indices(
+        &mut self,
+        haystack: &str,
+        needle: &str,
+        indices: &mut Vec<u32>,
+    ) -> Option<u32> {
+        indices.clear();
+        match_raw_fuzzy(
+            haystack,
+            needle,
+            self.config,
+            &mut self.scratch,
+            Some(indices),
+        )
+    }
+
+    /// Matches a pre-parsed multi-atom [`Pattern`] against `haystack`,
+    /// returning the summed score of all positive atoms if every atom succeeds.
+    pub fn match_pattern(&mut self, haystack: &str, pattern: &Pattern) -> Option<u32> {
+        let atoms = pattern.atoms();
+        if atoms.is_empty() {
+            return Some(0);
+        }
+
+        let mut total: u32 = 0;
+        let order = pattern.eval_order.as_slice();
+        let mut i = 0;
+        while i < order.len() {
+            let atom = &atoms[order[i]];
+            if atom.is_negative() {
+                if match_atom_positive(haystack, atom, self.config, &mut self.scratch, None)
+                    .is_some()
+                {
+                    return None;
+                }
+            } else {
+                match match_atom_positive(haystack, atom, self.config, &mut self.scratch, None) {
+                    Some(s) => total = total.saturating_add(s),
+                    None => return None,
+                }
+            }
+            i += 1;
+        }
+        Some(total)
+    }
+
+    /// Matches a pre-parsed multi-atom [`Pattern`] against `haystack` and
+    /// collects the sorted, unique 0-based character indices matched by all
+    /// positive atoms into `indices`.
+    ///
+    /// Clears `indices` before matching. Returns `None` (leaving `indices`
+    /// empty) if any positive atom fails or any negated atom matches.
+    pub fn match_pattern_indices(
+        &mut self,
+        haystack: &str,
+        pattern: &Pattern,
+        indices: &mut Vec<u32>,
+    ) -> Option<u32> {
+        indices.clear();
+        let atoms = pattern.atoms();
+        if atoms.is_empty() {
+            return Some(0);
+        }
+
+        let mut total: u32 = 0;
+        let mut positive_count: usize = 0;
+        let order = pattern.eval_order.as_slice();
+        let mut i = 0;
+        while i < order.len() {
+            let atom = &atoms[order[i]];
+            if atom.is_negative() {
+                if match_atom_positive(haystack, atom, self.config, &mut self.scratch, None)
+                    .is_some()
+                {
+                    indices.clear();
+                    return None;
+                }
+            } else {
+                match match_atom_positive(
+                    haystack,
+                    atom,
+                    self.config,
+                    &mut self.scratch,
+                    Some(&mut *indices),
+                ) {
+                    Some(s) => {
+                        total = total.saturating_add(s);
+                        positive_count += 1;
+                    }
+                    None => {
+                        indices.clear();
+                        return None;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        if positive_count > 1 && indices.len() > 1 {
+            sort_and_dedup(indices);
+        }
+
+        Some(total)
+    }
+}
+
+impl Default for Matcher {
+    fn default() -> Matcher {
+        Matcher::new(Config::DEFAULT)
+    }
+}
+
+fn sort_and_dedup(v: &mut Vec<u32>) {
+    v.sort_unstable();
+    let len = v.len();
+    if len <= 1 {
+        return;
+    }
+    let mut write = 1;
+    let mut read = 1;
+    while read < len {
+        if v[read] != v[write - 1] {
+            v[write] = v[read];
+            write += 1;
+        }
+        read += 1;
+    }
+    v.truncate(write);
+}
