@@ -9,10 +9,10 @@
 //! - `^foo` — prefix match ([`AtomKind::Prefix`])
 //! - `foo$` — suffix match ([`AtomKind::Suffix`])
 //! - `^foo$` — full-string exact match ([`AtomKind::Exact`])
-//! - `!atom` — negation (excludes candidates matching `atom`, composable with
-//!   any of the above modifiers, e.g. `!test`, `!.bak$`, `!^vendor/`)
-//! - `\ `, `\!`, `\^`, `\'`, `\$`, `\\` — backslash escapes for literal
-//!   whitespace or leading/trailing modifier characters.
+//! - `!atom` — negation (excludes candidates matching `atom`, composable with any of the above
+//!   modifiers, e.g. `!test`, `!.bak$`, `!^vendor/`)
+//! - `\ `, `\!`, `\^`, `\'`, `\$`, `\\` — backslash escapes for literal whitespace or
+//!   leading/trailing modifier characters.
 
 /// Controls how character case is handled during matching.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -74,10 +74,7 @@ pub(crate) fn fold_char_lower(c: char) -> char {
     if (c as u32) < 128 {
         (c as u8).to_ascii_lowercase() as char
     } else {
-        match c.to_lowercase().next() {
-            Some(lc) => lc,
-            None => c,
-        }
+        c.to_lowercase().next().unwrap_or(c)
     }
 }
 

@@ -488,10 +488,7 @@ fn fuzzy_ascii_core(
         return Some(0);
     }
 
-    let (start, end) = match ascii_prefilter_window(h, n_match, ignore_case) {
-        Some(win) => win,
-        None => return None,
-    };
+    let (start, end) = ascii_prefilter_window(h, n_match, ignore_case)?;
 
     let filename_start = if config.path_mode {
         find_filename_start_ascii(h)
@@ -839,10 +836,7 @@ fn fuzzy_unicode_core(
         return Some(0);
     }
 
-    let (start, end) = match unicode_prefilter_window(h_cmp, n_cmp) {
-        Some(win) => win,
-        None => return None,
-    };
+    let (start, end) = unicode_prefilter_window(h_cmp, n_cmp)?;
 
     let filename_start = if config.path_mode {
         find_filename_start_unicode(h_orig)

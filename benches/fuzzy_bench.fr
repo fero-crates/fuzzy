@@ -8,14 +8,33 @@ fn generate_repo_paths(count: usize) -> (Vec<String>, u64) {
         "vendor", "compiler", "runtime",
     ];
     let modules = [
-        "core", "net", "http", "parser", "lexer", "ast", "ir", "codegen", "runtime", "sync",
-        "fs", "io", "fmt", "cli", "ui", "editor", "fuzzy", "search", "index", "cache", "db",
-        "auth", "crypto", "metrics",
+        "core", "net", "http", "parser", "lexer", "ast", "ir", "codegen", "runtime", "sync", "fs",
+        "io", "fmt", "cli", "ui", "editor", "fuzzy", "search", "index", "cache", "db", "auth",
+        "crypto", "metrics",
     ];
     let stems = [
-        "main", "lib", "mod", "utils", "helpers", "config", "pattern", "score", "matcher",
-        "worker", "pool", "queue", "buffer", "reader", "writer", "client", "server", "router",
-        "handler", "test_runner", "serializer", "validator",
+        "main",
+        "lib",
+        "mod",
+        "utils",
+        "helpers",
+        "config",
+        "pattern",
+        "score",
+        "matcher",
+        "worker",
+        "pool",
+        "queue",
+        "buffer",
+        "reader",
+        "writer",
+        "client",
+        "server",
+        "router",
+        "handler",
+        "test_runner",
+        "serializer",
+        "validator",
     ];
     let exts = ["fr", "rs", "md", "toml", "json", "txt", "lock", "bak"];
 

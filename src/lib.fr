@@ -40,6 +40,8 @@
 //! assert_eq!(hits[0].index, 0);
 //! ```
 
+#![deny(missing_docs)]
+
 mod parallel;
 mod pattern;
 mod score;

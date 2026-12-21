@@ -52,10 +52,7 @@ fn cmp_ranked(a: &RankedItem, b: &RankedItem) -> Ordering {
 }
 
 fn default_thread_count() -> usize {
-    match thread::available_parallelism() {
-        Ok(n) => n.get(),
-        Err(_) => 1,
-    }
+    thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 fn scan_chunk<S: AsRef<str>>(
@@ -99,10 +96,7 @@ fn scan_chunk<S: AsRef<str>>(
                 len: len_u32,
             };
 
-            let keep = match cutoff {
-                Some(worst) => cmp_ranked(&cand, &worst) == Ordering::Less,
-                None => true,
-            };
+            let keep = cutoff.map_or(true, |worst| cmp_ranked(&cand, &worst) == Ordering::Less);
 
             if keep {
                 local.push(cand);
@@ -416,10 +410,7 @@ impl ParallelMatcher {
     /// Returns a reference to the candidate at `index`, if in bounds.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&str> {
-        match self.items.get(index) {
-            Some(s) => Some(s.as_str()),
-            None => None,
-        }
+        self.items.get(index).map(|s| s.as_str())
     }
 
     /// Returns the matcher [`Config`].

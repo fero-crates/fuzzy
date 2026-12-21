@@ -14,13 +14,30 @@ fn generate_repo_paths(count: usize) -> Vec<String> {
         "vendor",
     ];
     let modules = [
-        "core", "net", "http", "parser", "lexer", "ast", "ir", "codegen", "runtime", "sync",
-        "fs", "io", "fmt", "cli", "ui", "editor", "fuzzy", "search", "index", "cache",
+        "core", "net", "http", "parser", "lexer", "ast", "ir", "codegen", "runtime", "sync", "fs",
+        "io", "fmt", "cli", "ui", "editor", "fuzzy", "search", "index", "cache",
     ];
     let stems = [
-        "main", "lib", "mod", "utils", "helpers", "config", "pattern", "score", "matcher",
-        "worker", "pool", "queue", "buffer", "reader", "writer", "client", "server", "router",
-        "handler", "test_runner",
+        "main",
+        "lib",
+        "mod",
+        "utils",
+        "helpers",
+        "config",
+        "pattern",
+        "score",
+        "matcher",
+        "worker",
+        "pool",
+        "queue",
+        "buffer",
+        "reader",
+        "writer",
+        "client",
+        "server",
+        "router",
+        "handler",
+        "test_runner",
     ];
     let exts = ["fr", "rs", "md", "toml", "json", "txt", "lock", "bak"];
 
@@ -186,12 +203,16 @@ fn boundary_camelcase_and_consecutive_bonuses() {
 fn single_char_needle_optimal_position() {
     let mut m = Matcher::new(Config::path());
     let mut indices = Vec::new();
-    let score = m.fuzzy_indices("alpha/beta/gamma.fr", "g", &mut indices).unwrap();
+    let score = m
+        .fuzzy_indices("alpha/beta/gamma.fr", "g", &mut indices)
+        .unwrap();
     assert_eq!(score, m.fuzzy_match("alpha/beta/gamma.fr", "g").unwrap());
     assert_eq!(indices, vec![11]);
 
     // Multiple occurrences: filename start beats earlier mid-word occurrence.
-    let s2 = m.fuzzy_indices("xax/yby/alpha.fr", "a", &mut indices).unwrap();
+    let s2 = m
+        .fuzzy_indices("xax/yby/alpha.fr", "a", &mut indices)
+        .unwrap();
     assert_eq!(s2, m.fuzzy_match("xax/yby/alpha.fr", "a").unwrap());
     assert_eq!(indices, vec![8]);
 }
@@ -220,7 +241,9 @@ fn unicode_cjk_and_accented_matching() {
 
     // Accented Latin case-folding in Smart / Ignore / Respect modes.
     let mut smart = Matcher::new(Config::default().with_case_matching(CaseMatching::Smart));
-    let s_acc = smart.fuzzy_indices("Café_Résumé.txt", "résumé", &mut indices).unwrap();
+    let s_acc = smart
+        .fuzzy_indices("Café_Résumé.txt", "résumé", &mut indices)
+        .unwrap();
     assert_eq!(s_acc, smart.fuzzy_match("Café_Résumé.txt", "résumé").unwrap());
     verify_indices_match("Café_Résumé.txt", "résumé", indices.as_slice(), true);
     assert_eq!(indices, vec![5, 6, 7, 8, 9, 10]);
@@ -234,7 +257,9 @@ fn unicode_cjk_and_accented_matching() {
     assert!(ignore.fuzzy_match("café_résumé.txt", "RÉSUMÉ").is_some());
 
     // Mixed ASCII needle against Unicode haystack.
-    let s_mix = smart.fuzzy_indices("文档/readme_中文.md", "rmd", &mut indices).unwrap();
+    let s_mix = smart
+        .fuzzy_indices("文档/readme_中文.md", "rmd", &mut indices)
+        .unwrap();
     assert_eq!(s_mix, smart.fuzzy_match("文档/readme_中文.md", "rmd").unwrap());
     verify_indices_match("文档/readme_中文.md", "rmd", indices.as_slice(), true);
 }
