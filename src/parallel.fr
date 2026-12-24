@@ -228,105 +228,105 @@ fn match_slice_impl<S: AsRef<str> + Sync>(
     out
 }
 
-/// Matches `query` (parsed as a [`Pattern`]) against `items`, automatically
-/// parallelizing across CPU cores when `items.len() >= PARALLEL_THRESHOLD`.
-///
-/// Results are sorted descending by score, breaking ties by shorter candidate
-/// length first and then original index ascending. At most `limit` results are
-/// returned (pass `usize::MAX` for all matches).
-///
-/// # Examples
-///
-/// ```
-/// use fuzzy::{Config, match_list};
-///
-/// let files = ["src/main.fr", "src/lib.fr", "tests/main_test.fr"];
-/// let hits = match_list(&files, "main !test", Config::path(), 10);
-/// assert_eq!(hits.len(), 1);
-/// assert_eq!(hits[0].index, 0);
-/// ```
-pub fn match_list(items: &[&str], query: &str, config: Config, limit: usize) -> Vec<MatchItem> {
-    let pattern = Pattern::parse(query, config.case_matching);
-    match_slice_impl(items, &pattern, config, limit, 0, None)
+impl Matcher {
+    /// Matches `query` (parsed as a [`Pattern`]) against `items`, automatically
+    /// parallelizing across CPU cores when `items.len() >= PARALLEL_THRESHOLD`.
+    ///
+    /// Results are sorted descending by score, breaking ties by shorter
+    /// candidate length first and then original index ascending. At most
+    /// `limit` results are returned (pass `usize::MAX` for all matches).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fuzzy::{Config, Matcher};
+    ///
+    /// let files = ["src/main.fr", "src/lib.fr", "tests/main_test.fr"];
+    /// let hits = Matcher::match_list(&files, "main !test", Config::path(), 10);
+    /// assert_eq!(hits.len(), 1);
+    /// assert_eq!(hits[0].index, 0);
+    /// ```
+    pub fn match_list(items: &[&str], query: &str, config: Config, limit: usize) -> Vec<MatchItem> {
+        let pattern = Pattern::parse(query, config.case_matching);
+        match_slice_impl(items, &pattern, config, limit, 0, None)
+    }
+
+    /// Like [`Matcher::match_list`], but checks `cancel` periodically across
+    /// worker threads and returns an empty `Vec` promptly if `cancel` is set to
+    /// `true`.
+    pub fn match_list_cancel(
+        items: &[&str],
+        query: &str,
+        config: Config,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<MatchItem> {
+        let pattern = Pattern::parse(query, config.case_matching);
+        match_slice_impl(items, &pattern, config, limit, 0, Some(cancel))
+    }
+
+    /// Matches `query` (parsed as a [`Pattern`]) against a slice of owned
+    /// `String`s, automatically parallelizing large inputs across CPU cores.
+    pub fn match_strings(
+        items: &[String],
+        query: &str,
+        config: Config,
+        limit: usize,
+    ) -> Vec<MatchItem> {
+        let pattern = Pattern::parse(query, config.case_matching);
+        match_slice_impl(items, &pattern, config, limit, 0, None)
+    }
+
+    /// Like [`Matcher::match_strings`], with cooperative cancellation via
+    /// `cancel`.
+    pub fn match_strings_cancel(
+        items: &[String],
+        query: &str,
+        config: Config,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<MatchItem> {
+        let pattern = Pattern::parse(query, config.case_matching);
+        match_slice_impl(items, &pattern, config, limit, 0, Some(cancel))
+    }
 }
 
-/// Like [`match_list`], but checks `cancel` periodically across worker threads
-/// and returns an empty `Vec` promptly if `cancel` is set to `true`.
-pub fn match_list_cancel(
-    items: &[&str],
-    query: &str,
-    config: Config,
-    limit: usize,
-    cancel: &AtomicBool,
-) -> Vec<MatchItem> {
-    let pattern = Pattern::parse(query, config.case_matching);
-    match_slice_impl(items, &pattern, config, limit, 0, Some(cancel))
-}
+impl Pattern {
+    /// Matches this pre-parsed [`Pattern`] against `&[&str]`, automatically
+    /// parallelizing across CPU cores when `items.len() >= PARALLEL_THRESHOLD`.
+    pub fn match_list(&self, items: &[&str], config: Config, limit: usize) -> Vec<MatchItem> {
+        match_slice_impl(items, self, config, limit, 0, None)
+    }
 
-/// Matches a pre-parsed [`Pattern`] against `&[&str]`.
-pub fn match_pattern_list(
-    items: &[&str],
-    pattern: &Pattern,
-    config: Config,
-    limit: usize,
-) -> Vec<MatchItem> {
-    match_slice_impl(items, pattern, config, limit, 0, None)
-}
+    /// Like [`Pattern::match_list`], with cooperative cancellation via
+    /// `cancel`.
+    pub fn match_list_cancel(
+        &self,
+        items: &[&str],
+        config: Config,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<MatchItem> {
+        match_slice_impl(items, self, config, limit, 0, Some(cancel))
+    }
 
-/// Like [`match_pattern_list`], with cooperative cancellation via `cancel`.
-pub fn match_pattern_list_cancel(
-    items: &[&str],
-    pattern: &Pattern,
-    config: Config,
-    limit: usize,
-    cancel: &AtomicBool,
-) -> Vec<MatchItem> {
-    match_slice_impl(items, pattern, config, limit, 0, Some(cancel))
-}
+    /// Matches this pre-parsed [`Pattern`] against `&[String]`, automatically
+    /// parallelizing across CPU cores when `items.len() >= PARALLEL_THRESHOLD`.
+    pub fn match_strings(&self, items: &[String], config: Config, limit: usize) -> Vec<MatchItem> {
+        match_slice_impl(items, self, config, limit, 0, None)
+    }
 
-/// Matches `query` (parsed as a [`Pattern`]) against a slice of owned
-/// `String`s, automatically parallelizing large inputs across CPU cores.
-pub fn match_strings(
-    items: &[String],
-    query: &str,
-    config: Config,
-    limit: usize,
-) -> Vec<MatchItem> {
-    let pattern = Pattern::parse(query, config.case_matching);
-    match_slice_impl(items, &pattern, config, limit, 0, None)
-}
-
-/// Like [`match_strings`], with cooperative cancellation via `cancel`.
-pub fn match_strings_cancel(
-    items: &[String],
-    query: &str,
-    config: Config,
-    limit: usize,
-    cancel: &AtomicBool,
-) -> Vec<MatchItem> {
-    let pattern = Pattern::parse(query, config.case_matching);
-    match_slice_impl(items, &pattern, config, limit, 0, Some(cancel))
-}
-
-/// Matches a pre-parsed [`Pattern`] against `&[String]`.
-pub fn match_pattern_strings(
-    items: &[String],
-    pattern: &Pattern,
-    config: Config,
-    limit: usize,
-) -> Vec<MatchItem> {
-    match_slice_impl(items, pattern, config, limit, 0, None)
-}
-
-/// Like [`match_pattern_strings`], with cooperative cancellation via `cancel`.
-pub fn match_pattern_strings_cancel(
-    items: &[String],
-    pattern: &Pattern,
-    config: Config,
-    limit: usize,
-    cancel: &AtomicBool,
-) -> Vec<MatchItem> {
-    match_slice_impl(items, pattern, config, limit, 0, Some(cancel))
+    /// Like [`Pattern::match_strings`], with cooperative cancellation via
+    /// `cancel`.
+    pub fn match_strings_cancel(
+        &self,
+        items: &[String],
+        config: Config,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<MatchItem> {
+        match_slice_impl(items, self, config, limit, 0, Some(cancel))
+    }
 }
 
 /// Reusable, `Clone`-able candidate snapshot for repeated parallel searches

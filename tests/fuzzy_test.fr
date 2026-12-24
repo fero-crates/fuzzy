@@ -3,10 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use fuzzy::{
-    AtomKind, CaseMatching, Config, Matcher, ParallelMatcher, Pattern, match_list,
-    match_list_cancel, match_pattern_strings, match_strings, match_strings_cancel,
-};
+use fuzzy::{AtomKind, CaseMatching, Config, Matcher, ParallelMatcher, Pattern};
 
 fn generate_repo_paths(count: usize) -> Vec<String> {
     let roots = [
@@ -377,7 +374,7 @@ fn fuzzy_match_and_indices_equivalence_and_reuse() {
 fn tie_breaking_order() {
     // Same score: shorter length wins, then original index ascending.
     let items = ["foo_long_name", "foo_mid", "foo_a", "foo_b"];
-    let hits = match_list(&items, "foo", Config::default(), 10);
+    let hits = Matcher::match_list(&items, "foo", Config::default(), 10);
     assert_eq!(hits.len(), 4);
     assert_eq!(items[hits[0].index], "foo_a");
     assert_eq!(items[hits[1].index], "foo_b");
@@ -385,7 +382,7 @@ fn tie_breaking_order() {
     assert_eq!(items[hits[3].index], "foo_long_name");
 
     // limit = 0 returns empty.
-    assert!(match_list(&items, "foo", Config::default(), 0).is_empty());
+    assert!(Matcher::match_list(&items, "foo", Config::default(), 0).is_empty());
 }
 
 #[test]
@@ -410,8 +407,8 @@ fn parallel_matches_single_thread_exact_equivalence_20k() {
         // Bounded top-50 equivalence.
         let single_50 = pm_single.search(q, 50);
         let par_50 = pm_auto.search(q, 50);
-        let list_50 = match_list(refs.as_slice(), q, cfg, 50);
-        let str_50 = match_strings(paths.as_slice(), q, cfg, 50);
+        let list_50 = Matcher::match_list(refs.as_slice(), q, cfg, 50);
+        let str_50 = Matcher::match_strings(paths.as_slice(), q, cfg, 50);
         assert_eq!(single_50, par_50, "top-50 mismatch for query '{}'", q);
         assert_eq!(single_50, list_50, "match_list mismatch for query '{}'", q);
         assert_eq!(single_50, str_50, "match_strings mismatch for query '{}'", q);
@@ -427,8 +424,10 @@ fn parallel_matches_single_thread_exact_equivalence_20k() {
     // Pre-parsed Pattern API equivalence.
     let pat = Pattern::parse("parser handler !test .fr$", cfg.case_matching);
     let expected = pm_single.search_pattern(&pat, 100);
-    let got = match_pattern_strings(paths.as_slice(), &pat, cfg, 100);
+    let got = pat.match_strings(paths.as_slice(), cfg, 100);
     assert_eq!(expected, got);
+    let got_refs = pat.match_list(refs.as_slice(), cfg, 100);
+    assert_eq!(expected, got_refs);
 }
 
 #[test]
@@ -439,9 +438,14 @@ fn cancellation_with_atomic_bool() {
 
     // Already-cancelled flag returns empty immediately on both small & large inputs.
     let cancelled = AtomicBool::new(true);
-    assert!(match_list_cancel(&refs[0..100], "main", cfg, 50, &cancelled).is_empty());
-    assert!(match_list_cancel(refs.as_slice(), "main", cfg, 50, &cancelled).is_empty());
-    assert!(match_strings_cancel(paths.as_slice(), "main", cfg, 50, &cancelled).is_empty());
+    assert!(Matcher::match_list_cancel(&refs[0..100], "main", cfg, 50, &cancelled).is_empty());
+    assert!(Matcher::match_list_cancel(refs.as_slice(), "main", cfg, 50, &cancelled).is_empty());
+    assert!(
+        Matcher::match_strings_cancel(paths.as_slice(), "main", cfg, 50, &cancelled).is_empty()
+    );
+    let pat = Pattern::parse("main", cfg.case_matching);
+    assert!(pat.match_list_cancel(refs.as_slice(), cfg, 50, &cancelled).is_empty());
+    assert!(pat.match_strings_cancel(paths.as_slice(), cfg, 50, &cancelled).is_empty());
 
     // Uncancelled flag returns exact results.
     let active = AtomicBool::new(false);

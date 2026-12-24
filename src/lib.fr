@@ -27,15 +27,16 @@
 //!
 //! # Multi-Threaded Matching
 //!
-//! For large candidate lists (4,096+ items), [`match_list`], [`match_strings`],
-//! and [`ParallelMatcher`] automatically fan out across CPU cores using scoped
-//! worker threads with per-thread scratch buffers and zero lock contention:
+//! For large candidate lists (4,096+ items), [`Matcher::match_list`],
+//! [`Matcher::match_strings`], [`Pattern::match_list`], and [`ParallelMatcher`]
+//! automatically fan out across CPU cores using scoped worker threads with
+//! per-thread scratch buffers and zero lock contention:
 //!
 //! ```
-//! use fuzzy::{Config, match_list};
+//! use fuzzy::{Config, Matcher};
 //!
 //! let items = ["src/main.fr", "src/lib.fr", "benches/fuzzy_bench.fr"];
-//! let hits = match_list(&items, "main", Config::path(), 10);
+//! let hits = Matcher::match_list(&items, "main", Config::path(), 10);
 //! assert_eq!(hits.len(), 1);
 //! assert_eq!(hits[0].index, 0);
 //! ```
@@ -46,11 +47,7 @@ mod parallel;
 mod pattern;
 mod score;
 
-pub use parallel::{
-    MatchItem, PARALLEL_THRESHOLD, ParallelMatcher, match_list, match_list_cancel,
-    match_pattern_list, match_pattern_list_cancel, match_pattern_strings,
-    match_pattern_strings_cancel, match_strings, match_strings_cancel,
-};
+pub use parallel::{MatchItem, PARALLEL_THRESHOLD, ParallelMatcher};
 pub use pattern::{Atom, AtomKind, CaseMatching, Pattern};
 pub use score::Config;
 use score::{Scratch, match_atom_positive, match_raw_fuzzy};

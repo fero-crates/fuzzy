@@ -1,6 +1,6 @@
 [package]
 name = "fuzzy"
-version = "0.1.1"
+version = "0.2.0"
 description = "High-performance, multi-threaded fuzzy matcher and scorer for file pickers, command palettes, and symbol search"
 license = "MIT"
 repository = "https://github.com/fero-crates/fuzzy"
