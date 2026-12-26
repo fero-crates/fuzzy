@@ -1,16 +1,17 @@
 //! Multi-threaded parallel fuzzy matching with cooperative cancellation and
 //! exact Top-K ranking.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
 use std::{
     cmp::Ordering,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
-    thread,
 };
 
-use crate::{Matcher, Pattern, score::Config};
+use crate::{Config, Matcher, Pattern};
 
 /// Minimum number of candidate items before work is fanned out across worker
 /// threads. Below this threshold matching runs directly on the calling thread
@@ -51,6 +52,7 @@ fn cmp_ranked(a: &RankedItem, b: &RankedItem) -> Ordering {
     a.index.cmp(&b.index)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn default_thread_count() -> usize {
     thread::available_parallelism().map_or(1, |n| n.get())
 }
@@ -119,6 +121,101 @@ fn scan_chunk<S: AsRef<str>>(
     local
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_items<S: AsRef<str> + Sync>(
+    items: &[S],
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+    threads: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<RankedItem> {
+    let num_threads = if threads == 0 {
+        default_thread_count()
+    } else {
+        threads
+    };
+
+    if items.len() < PARALLEL_THRESHOLD || num_threads <= 1 {
+        return scan_chunk(items, 0, pattern, config, limit, cancel);
+    }
+
+    let effective_threads = if num_threads > items.len() {
+        items.len()
+    } else {
+        num_threads
+    };
+    let chunk_size = (items.len() + effective_threads - 1) / effective_threads;
+
+    let all_parts: Vec<Vec<RankedItem>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(effective_threads - 1);
+
+        // First chunk executes on the calling thread while workers run the
+        // rest.
+        let first_end = if chunk_size < items.len() {
+            chunk_size
+        } else {
+            items.len()
+        };
+
+        let mut start = first_end;
+        while start < items.len() {
+            let end = if start + chunk_size < items.len() {
+                start + chunk_size
+            } else {
+                items.len()
+            };
+            let slice = &items[start..end];
+            let chunk_offset = start;
+            handles
+                .push(scope.spawn(move || {
+                    scan_chunk(slice, chunk_offset, pattern, config, limit, cancel)
+                }));
+            start = end;
+        }
+
+        let first_part = scan_chunk(&items[0..first_end], 0, pattern, config, limit, cancel);
+
+        let mut parts = Vec::with_capacity(handles.len() + 1);
+        parts.push(first_part);
+        for h in handles {
+            match h.join() {
+                Ok(part) => parts.push(part),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        parts
+    });
+
+    if let Some(flag) = cancel {
+        if flag.load(AtomicOrdering::Relaxed) {
+            return Vec::new();
+        }
+    }
+
+    let mut total = 0;
+    for p in all_parts.iter() {
+        total += p.len();
+    }
+    let mut combined = Vec::with_capacity(total);
+    for mut p in all_parts {
+        combined.append(&mut p);
+    }
+    combined
+}
+
+#[cfg(target_arch = "wasm32")]
+fn scan_items<S: AsRef<str> + Sync>(
+    items: &[S],
+    pattern: &Pattern,
+    config: Config,
+    limit: usize,
+    _threads: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<RankedItem> {
+    scan_chunk(items, 0, pattern, config, limit, cancel)
+}
+
 fn match_slice_impl<S: AsRef<str> + Sync>(
     items: &[S],
     pattern: &Pattern,
@@ -136,76 +233,7 @@ fn match_slice_impl<S: AsRef<str> + Sync>(
         }
     }
 
-    let num_threads = if threads == 0 {
-        default_thread_count()
-    } else {
-        threads
-    };
-
-    let mut merged: Vec<RankedItem> = if items.len() < PARALLEL_THRESHOLD || num_threads <= 1 {
-        scan_chunk(items, 0, pattern, config, limit, cancel)
-    } else {
-        let effective_threads = if num_threads > items.len() {
-            items.len()
-        } else {
-            num_threads
-        };
-        let chunk_size = (items.len() + effective_threads - 1) / effective_threads;
-
-        let all_parts: Vec<Vec<RankedItem>> = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(effective_threads - 1);
-
-            // First chunk executes on the calling thread while workers run the
-            // rest.
-            let first_end = if chunk_size < items.len() {
-                chunk_size
-            } else {
-                items.len()
-            };
-
-            let mut start = first_end;
-            while start < items.len() {
-                let end = if start + chunk_size < items.len() {
-                    start + chunk_size
-                } else {
-                    items.len()
-                };
-                let slice = &items[start..end];
-                let chunk_offset = start;
-                handles.push(scope.spawn(move || {
-                    scan_chunk(slice, chunk_offset, pattern, config, limit, cancel)
-                }));
-                start = end;
-            }
-
-            let first_part = scan_chunk(&items[0..first_end], 0, pattern, config, limit, cancel);
-
-            let mut parts = Vec::with_capacity(handles.len() + 1);
-            parts.push(first_part);
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    parts.push(part);
-                }
-            }
-            parts
-        });
-
-        if let Some(flag) = cancel {
-            if flag.load(AtomicOrdering::Relaxed) {
-                return Vec::new();
-            }
-        }
-
-        let mut total = 0;
-        for p in all_parts.iter() {
-            total += p.len();
-        }
-        let mut combined = Vec::with_capacity(total);
-        for mut p in all_parts {
-            combined.append(&mut p);
-        }
-        combined
-    };
+    let mut merged = scan_items(items, pattern, config, limit, threads, cancel);
 
     if let Some(flag) = cancel {
         if flag.load(AtomicOrdering::Relaxed) {
@@ -383,7 +411,8 @@ impl ParallelMatcher {
 
     /// Overrides the worker thread count (`0` restores automatic detection via
     /// `std::thread::available_parallelism`, `1` forces single-threaded
-    /// execution).
+    /// execution). On `wasm32` targets, searches always run sequentially on the
+    /// calling thread.
     pub fn with_threads(mut self, threads: usize) -> ParallelMatcher {
         self.threads = threads;
         self

@@ -1,0 +1,64 @@
+//! Interactive-style file picker example demonstrating `ParallelMatcher`,
+//! multi-atom `Pattern::parse`, character-index highlighting, and cooperative
+//! cancellation via `AtomicBool`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use fuzzy::{Config, Matcher, ParallelMatcher, Pattern};
+
+fn highlight(text: &str, indices: &[u32]) -> String {
+    let mut out = String::with_capacity(text.len() + indices.len() * 2);
+    let mut next_idx: usize = 0;
+    for (char_pos, ch) in text.chars().enumerate() {
+        if next_idx < indices.len() && indices[next_idx] as usize == char_pos {
+            out.push('[');
+            out.push(ch);
+            out.push(']');
+            next_idx += 1;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn main() {
+    let files = vec![
+        String::from("src/main.fr"),
+        String::from("src/lib.fr"),
+        String::from("src/config.fr"),
+        String::from("src/parallel.fr"),
+        String::from("src/pattern.fr"),
+        String::from("src/score.fr"),
+        String::from("tests/fuzzy_test.fr"),
+        String::from("benches/fuzzy_bench.fr"),
+        String::from("examples/picker.fr"),
+        String::from("README.md"),
+    ];
+
+    let config = Config::path();
+    let picker = ParallelMatcher::new(files, config);
+    let cancel = AtomicBool::new(false);
+
+    // Search with a multi-atom extended query: fuzzy match `src` and `par`,
+    // exclude `test`, and require `.fr` suffix.
+    let query = "src par !test .fr$";
+    let pattern = Pattern::parse(query, config.case_matching);
+    let hits = picker.search_pattern_cancel(&pattern, 5, &cancel);
+
+    println!("Query: \"{}\"", query);
+    let mut highlighter = Matcher::new(config);
+    let mut indices: Vec<u32> = Vec::new();
+    for hit in hits.iter() {
+        if let Some(path) = picker.get(hit.index) {
+            let _ = highlighter.match_pattern_indices(path, &pattern, &mut indices);
+            println!("  {:4}  {}", hit.score, highlight(path, indices.as_slice()));
+        }
+    }
+
+    // Cooperative cancellation stops searches immediately when superseded by a
+    // newer keystroke.
+    cancel.store(true, Ordering::Relaxed);
+    let cancelled_hits = picker.search_pattern_cancel(&pattern, 5, &cancel);
+    println!("Cancelled search returned {} hits.", cancelled_hits.len());
+}

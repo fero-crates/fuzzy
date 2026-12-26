@@ -1,7 +1,10 @@
 //! Core Smith-Waterman fuzzy scoring engine with ASCII fast path and Unicode
 //! fallback.
 
-use crate::pattern::{Atom, AtomKind, CaseMatching, fold_char_lower};
+use crate::{
+    config::Config,
+    pattern::{Atom, AtomKind, fold_char_lower},
+};
 
 // ---------------------------------------------------------------------------
 // Scoring constants (nucleo / fzf v2 inspired)
@@ -39,86 +42,6 @@ const CLASS_NON_WORD: u8 = 2;
 const CLASS_LOWER: u8 = 3;
 const CLASS_UPPER: u8 = 4;
 const CLASS_NUMBER: u8 = 5;
-
-/// Matcher configuration controlling case sensitivity and scoring bonuses.
-///
-/// # Examples
-///
-/// ```
-/// use fuzzy::{CaseMatching, Config};
-///
-/// let default_cfg = Config::default();
-/// assert_eq!(default_cfg.case_matching, CaseMatching::Smart);
-/// assert!(default_cfg.prefer_prefix);
-/// assert!(!default_cfg.path_mode);
-///
-/// let path_cfg = Config::path();
-/// assert!(path_cfg.path_mode);
-/// ```
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Config {
-    /// How uppercase and lowercase characters are compared.
-    pub case_matching: CaseMatching,
-    /// When `true`, awards an extra bonus for matches starting at index `0`.
-    pub prefer_prefix: bool,
-    /// When `true`, favors path separator boundaries (`/` and `\`) and matches
-    /// inside the trailing filename segment over directory prefixes.
-    pub path_mode: bool,
-}
-
-impl Config {
-    /// Default configuration: smart case, prefix preference enabled, general
-    /// text mode (`path_mode = false`).
-    pub const DEFAULT: Config = Config {
-        case_matching: CaseMatching::Smart,
-        prefer_prefix: true,
-        path_mode: false,
-    };
-
-    /// Preset optimized for file paths: smart case, strong bonuses on `/` and
-    /// `\` path boundaries and trailing filename matches.
-    pub const fn path() -> Config {
-        Config {
-            case_matching: CaseMatching::Smart,
-            prefer_prefix: false,
-            path_mode: true,
-        }
-    }
-
-    /// Returns a copy of this config with a different [`CaseMatching`] mode.
-    pub const fn with_case_matching(self, case_matching: CaseMatching) -> Config {
-        Config {
-            case_matching,
-            prefer_prefix: self.prefer_prefix,
-            path_mode: self.path_mode,
-        }
-    }
-
-    /// Returns a copy of this config with `prefer_prefix` set to
-    /// `prefer_prefix`.
-    pub const fn with_prefer_prefix(self, prefer_prefix: bool) -> Config {
-        Config {
-            case_matching: self.case_matching,
-            prefer_prefix,
-            path_mode: self.path_mode,
-        }
-    }
-
-    /// Returns a copy of this config with `path_mode` set to `path_mode`.
-    pub const fn with_path_mode(self, path_mode: bool) -> Config {
-        Config {
-            case_matching: self.case_matching,
-            prefer_prefix: self.prefer_prefix,
-            path_mode,
-        }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Config {
-        Config::DEFAULT
-    }
-}
 
 /// Reusable DP scratch buffers.
 #[derive(Clone, Debug, Default)]

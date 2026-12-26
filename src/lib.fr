@@ -43,13 +43,14 @@
 
 #![deny(missing_docs)]
 
+mod config;
 mod parallel;
 mod pattern;
 mod score;
 
+pub use config::Config;
 pub use parallel::{MatchItem, PARALLEL_THRESHOLD, ParallelMatcher};
 pub use pattern::{Atom, AtomKind, CaseMatching, Pattern};
-pub use score::Config;
 use score::{Scratch, match_atom_positive, match_raw_fuzzy};
 
 /// Single-threaded fuzzy matcher holding reusable DP scratch buffers.
